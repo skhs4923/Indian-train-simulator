@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { RakeConfig } from './data/rollingStock';
-import { WeatherMode } from './sim/physics';
+import { RakeConfig, getLocoById } from './data/rollingStock';
+import {
+  WeatherMode,
+  hasElectricTractionPower,
+  isElectricLoco,
+  toggleDoorsAtStation,
+} from './sim/physics';
 import {
   CameraViewMode,
   applyNewSession,
@@ -145,9 +150,18 @@ export default function App() {
 
       soundEngine.unlock();
       const p = simBus.physics;
+      const loco = getLocoById(simBus.rakeConfig.locoId);
 
       switch (key) {
         case 'w':
+          if (!hasElectricTractionPower(p, loco)) {
+            p.tractiveEffortKn = 0;
+            p.throttleFraction = 0;
+            p.electricPowerCut = true;
+            soundEngine.playClickTone(210, 0.06);
+            notifySimListeners();
+            break;
+          }
           if (p.throttleNotch < 8) {
             p.throttleNotch += 1;
             soundEngine.playClickTone(480 + p.throttleNotch * 28, 0.045);
@@ -187,28 +201,39 @@ export default function App() {
           notifySimListeners();
           break;
         case 'r':
-          if (p.reverser < 1) {
-            p.reverser = (p.reverser + 1) as -1 | 0 | 1;
-            soundEngine.playClickTone(520, 0.05);
-            notifySimListeners();
-          }
+          p.reverser = (p.reverser === 1 ? 0 : p.reverser === 0 ? -1 : 1) as -1 | 0 | 1;
+          soundEngine.playClickTone(520, 0.05);
+          notifySimListeners();
           break;
         case 'f':
-          if (p.reverser > -1) {
-            p.reverser = (p.reverser - 1) as -1 | 0 | 1;
-            soundEngine.playClickTone(360, 0.05);
+          // Passenger Doors unlock/toggle & advance route target when arrived at platform STOP MARKER
+          if (p.speedKmh < 5) {
+            simBus.physics = toggleDoorsAtStation(p, simBus.corridor);
+            soundEngine.playClickTone(simBus.physics.doorsOpen ? 640 : 420, 0.08);
             notifySimListeners();
           }
           break;
         case 'p':
           p.pantographRaised = !p.pantographRaised;
-          if (!p.pantographRaised) p.vcbClosed = false;
+          if (!p.pantographRaised) {
+            p.vcbClosed = false;
+            if (isElectricLoco(loco)) {
+              p.tractiveEffortKn = 0;
+              p.throttleFraction = 0;
+              p.electricPowerCut = true;
+            }
+          }
           soundEngine.playClickTone(620, 0.08);
           notifySimListeners();
           break;
         case 'v':
           if (p.pantographRaised) {
             p.vcbClosed = !p.vcbClosed;
+            if (!p.vcbClosed && isElectricLoco(loco)) {
+              p.tractiveEffortKn = 0;
+              p.throttleFraction = 0;
+              p.electricPowerCut = true;
+            }
             soundEngine.playClickTone(290, 0.09);
             notifySimListeners();
           }
@@ -218,8 +243,19 @@ export default function App() {
           notifySimListeners();
           break;
         case 'l':
-          p.headlightOn = !p.headlightOn;
+          p.headlightMode = p.headlightMode === 'high' ? 'dim' : p.headlightMode === 'dim' ? 'off' : 'high';
+          p.headlightOn = p.headlightMode !== 'off';
           soundEngine.playClickTone(680, 0.04);
+          notifySimListeners();
+          break;
+        case 'm':
+          p.markerLightsOn = !p.markerLightsOn;
+          soundEngine.playClickTone(580, 0.04);
+          notifySimListeners();
+          break;
+        case 'g':
+          p.vcdAckTimeSec = p.elapsedSec;
+          soundEngine.playClickTone(820, 0.04);
           notifySimListeners();
           break;
         case 'b':

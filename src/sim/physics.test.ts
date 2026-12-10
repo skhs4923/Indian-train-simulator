@@ -6,6 +6,7 @@ import {
   createInitialPhysicsState,
   getWeatherAdhesionCoefficient,
   stepTrainPhysics,
+  toggleDoorsAtStation,
 } from './physics';
 
 test('rolling stock catalog contains all requested Indian Railways locomotive classes and valid consist masses', () => {
@@ -86,6 +87,74 @@ test('sander increases monsoon adhesion and OHE neutral section trips VCB if lef
   state = stepTrainPhysics(state, 0.05, cfg, corridor, 'clear');
   assert.equal(state.vcbClosed, false);
   assert.equal(state.vcbTrippedWarning, true);
+  assert.equal(state.tractiveEffortKn, 0);
+});
+
+test('VCB open or pantograph down immediately sets tractiveEffort to 0 kN and blocks electric acceleration', () => {
+  const corridor = buildRouteCorridor('NDLS', 'AGC');
+  const cfg: RakeConfig = {
+    locoId: 'wap7',
+    liveryId: 'wap7_gzb',
+    coachId: 'lhb_rajdhani',
+    consistCount: 16,
+    pushPullRearLoco: false,
+  };
+  let state = createInitialPhysicsState(cfg, corridor);
+  state.trainBrakeA9 = 0;
+  state.throttleNotch = 8;
+
+  // Open VCB: immediate 0 kN tractive effort & zero acceleration
+  state.vcbClosed = false;
+  for (let i = 0; i < 40; i++) {
+    state = stepTrainPhysics(state, 0.05, cfg, corridor, 'clear');
+  }
+  assert.equal(state.tractiveEffortKn, 0);
+  assert.equal(state.electricPowerCut, true);
+  assert.equal(state.speedKmh, 0);
+
+  // Close VCB but lower pantograph: still immediate 0 kN tractive effort & zero acceleration
+  state.vcbClosed = true;
+  state.pantographRaised = false;
+  state = stepTrainPhysics(state, 0.05, cfg, corridor, 'clear');
+  assert.equal(state.tractiveEffortKn, 0);
+  assert.equal(state.electricPowerCut, true);
+  assert.equal(state.speedKmh, 0);
+
+  // Raise pantograph & close VCB: power returns and train accelerates
+  state.pantographRaised = true;
+  state.pantographHeight = 1;
+  state.vcbClosed = true;
+  for (let i = 0; i < 80; i++) {
+    state = stepTrainPhysics(state, 0.05, cfg, corridor, 'clear');
+  }
+  assert.equal(state.electricPowerCut, false);
+  assert.ok(state.tractiveEffortKn > 50, `Expected positive TE, got ${state.tractiveEffortKn}`);
+  assert.ok(state.speedKmh > 1, `Expected train to accelerate, got ${state.speedKmh}`);
+});
+
+test('station stop detection triggers within ±25m at < 0.5 km/h, unlocks doors on [F], and advances route target', () => {
+  const corridor = buildRouteCorridor('NDLS', 'AGC');
+  const cfg: RakeConfig = {
+    locoId: 'wap7',
+    liveryId: 'wap7_gzb',
+    coachId: 'lhb_rajdhani',
+    consistCount: 16,
+    pushPullRearLoco: false,
+  };
+  let state = createInitialPhysicsState(cfg, corridor);
+  state.distanceM = 18; // within ±25m of NDLS STOP MARKER
+  state.speedMs = 0.05; // 0.18 km/h (< 0.5 km/h)
+  state = stepTrainPhysics(state, 0.05, cfg, corridor, 'clear');
+  assert.equal(state.stationArrived, true);
+  assert.equal(state.arrivedStationCode, 'NDLS');
+
+  // Press [F]: automatically unlocks & opens doors and advances target to next scheduled station
+  state = toggleDoorsAtStation(state, corridor);
+  assert.equal(state.doorsOpen, true);
+  assert.equal(state.stationArrived, false);
+  assert.notEqual(state.nextStationCode, 'NDLS');
+  assert.ok(state.targetStopIndex >= 1);
+  assert.ok(state.nextStationDistM > 1000);
 });
 
 test('Kavach ATP triggers brake intervention when overspeeding above ceiling', () => {

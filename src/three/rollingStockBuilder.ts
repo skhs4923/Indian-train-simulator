@@ -1,11 +1,17 @@
 import * as THREE from 'three';
 import { CoachSpec, LocoLivery, LocomotiveSpec } from '../data/rollingStock';
 import {
+  LiveCanvasHandle,
+  createCenterCabDisplayCanvas,
+  createKavachDmiCanvas,
+  getCabDeskTextures,
   getCabDialTexture,
+  getCabSwitchPanelTexture,
   getCoachSideTextures,
   getContactShadowTexture,
-  getKavachDmiTexture,
-  getLocoSideTexture,
+  getLocoFrontTexture,
+  getLocoSideTextures,
+  getWhitePressureDialTexture,
 } from './textures';
 
 export interface AnimatedLocoHandles {
@@ -21,16 +27,23 @@ export interface AnimatedLocoHandles {
   headlightMeshes: THREE.Mesh[];
   headlightCone?: THREE.Mesh;
   flasherMesh?: THREE.Mesh;
-  // Detailed 3D Cab interior animated instruments (Camera 1)
+  // Detailed 3D Cab interior animated instruments (Camera 1 matching Reference Image 1)
   cabGroup: THREE.Group;
   speedNeedle: THREE.Object3D;
   bpNeedle: THREE.Object3D;
+  fpNeedle: THREE.Object3D;
+  bcNeedle: THREE.Object3D;
+  mrNeedle: THREE.Object3D;
   teNeedle: THREE.Object3D;
   throttleLever: THREE.Object3D;
+  reverserLever: THREE.Object3D;
   brakeLever: THREE.Object3D;
+  locoBrakeLever: THREE.Object3D;
   wiperLeft: THREE.Object3D;
   wiperRight: THREE.Object3D;
   kavachLedMesh: THREE.Mesh;
+  centerDisplay: LiveCanvasHandle;
+  kavachDisplay: LiveCanvasHandle;
 }
 
 export interface AnimatedCoachHandles {
@@ -39,59 +52,161 @@ export interface AnimatedCoachHandles {
   bodyMaterial?: THREE.MeshStandardMaterial;
 }
 
-// Shared reusable geometries to keep draw overhead and memory ultra-low
-const sharedWheelGeo = new THREE.CylinderGeometry(0.52, 0.52, 0.16, 14);
-sharedWheelGeo.rotateZ(Math.PI / 2);
-const sharedAxleGeo = new THREE.CylinderGeometry(0.09, 0.09, 1.82, 8);
+// Shared reusable flanged steel railway wheel (LatheGeometry profile: hub, recessed web, tread & inner flange!)
+const sharedWheelGeo = (() => {
+  const pts = [
+    new THREE.Vector2(0.08, -0.075),
+    new THREE.Vector2(0.18, -0.075),
+    new THREE.Vector2(0.22, -0.045),
+    new THREE.Vector2(0.41, -0.045),
+    new THREE.Vector2(0.44, -0.072),
+    new THREE.Vector2(0.515, -0.072), // outer tread rim
+    new THREE.Vector2(0.525, 0.048),  // tapered running tread
+    new THREE.Vector2(0.568, 0.062),  // inner broad-gauge wheel flange peak
+    new THREE.Vector2(0.568, 0.082),
+    new THREE.Vector2(0.44, 0.082),
+    new THREE.Vector2(0.41, 0.045),
+    new THREE.Vector2(0.22, 0.045),
+    new THREE.Vector2(0.18, 0.075),
+    new THREE.Vector2(0.08, 0.075),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 18);
+  geo.rotateZ(Math.PI / 2);
+  geo.computeVertexNormals();
+  return geo;
+})();
+
+const sharedBrakeDiscGeo = (() => {
+  const geo = new THREE.CylinderGeometry(0.32, 0.32, 0.045, 14);
+  geo.rotateZ(Math.PI / 2);
+  return geo;
+})();
+
+const sharedAxleGeo = new THREE.CylinderGeometry(0.085, 0.085, 1.86, 10);
 sharedAxleGeo.rotateZ(Math.PI / 2);
-const sharedBufferGeo = new THREE.CylinderGeometry(0.16, 0.18, 0.34, 10);
+const sharedBufferGeo = new THREE.CylinderGeometry(0.16, 0.18, 0.34, 12);
 sharedBufferGeo.rotateX(Math.PI / 2);
+
+// Chamfered, sloped aerodynamic WAP-7 / electric locomotive nose profile (ExtrudeGeometry!)
+const sharedSlopedNoseGeo = (() => {
+  const shape = new THREE.Shape();
+  // 2D cross-section in (Z, Y) plane: z=0 at cab bulkhead back, protruding toward -Z (front)
+  shape.moveTo(0, 0);
+  shape.lineTo(1.12, 0.05);   // lower skirt lip
+  shape.lineTo(1.24, 0.72);   // angled nose bumper belt
+  shape.lineTo(0.92, 2.24);   // sloped windshield face
+  shape.lineTo(0.54, 2.52);   // chamfered forehead roof brow
+  shape.lineTo(0, 2.52);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 2.86,
+    bevelEnabled: true,
+    bevelThickness: 0.09,
+    bevelSize: 0.08,
+    bevelSegments: 2,
+    steps: 1,
+  });
+  // Center extruded width along X (-1.43 .. +1.43) and align nose pointing toward -Z
+  geo.translate(0, 0, -1.43);
+  geo.rotateY(Math.PI / 2);
+  geo.computeVertexNormals();
+  return geo;
+})();
 
 const darkSteelMat = new THREE.MeshStandardMaterial({
   color: '#1E242D',
-  roughness: 0.42,
+  roughness: 0.44,
   metalness: 0.78,
 });
 
+const forgedIronMat = new THREE.MeshStandardMaterial({
+  color: '#2B333E',
+  roughness: 0.56,
+  metalness: 0.68,
+});
+
 const chromeSteelMat = new THREE.MeshStandardMaterial({
-  color: '#CBD5E1',
+  color: '#D8E0EA',
   roughness: 0.22,
   metalness: 0.9,
 });
 
-const glassMat = new THREE.MeshStandardMaterial({
-  color: '#0D1726',
-  roughness: 0.12,
-  metalness: 0.35,
+const brakeDiscMat = new THREE.MeshStandardMaterial({
+  color: '#94A3B8',
+  roughness: 0.32,
+  metalness: 0.85,
+});
+
+const coilSpringMat = new THREE.MeshStandardMaterial({
+  color: '#CBD5E1',
+  roughness: 0.3,
+  metalness: 0.82,
+});
+
+const glassMat = new THREE.MeshPhysicalMaterial({
+  color: '#0B1726',
+  roughness: 0.08,
+  metalness: 0.2,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.06,
   transparent: true,
-  opacity: 0.55,
+  opacity: 0.78,
 });
 
 const rubberMat = new THREE.MeshStandardMaterial({
-  color: '#18181B',
-  roughness: 0.9,
-  metalness: 0.05,
+  color: '#15171B',
+  roughness: 0.92,
+  metalness: 0.04,
 });
 
+const copperBusbarMat = new THREE.MeshStandardMaterial({
+  color: '#B45309',
+  roughness: 0.28,
+  metalness: 0.88,
+});
+
+const porcelainInsulatorMat = new THREE.MeshStandardMaterial({
+  color: '#7C2D12',
+  roughness: 0.22,
+  metalness: 0.12,
+});
+
+// Open-Frame Multi-Part Steel Bogie (Longitudinal Side Beams, Bolster, Helical Coil Springs, Brake Discs & Flanged LatheGeometry Wheels)
 function buildBogie(axleCount: 2 | 3, wheelsOut: THREE.Mesh[]): THREE.Group {
   const bogie = new THREE.Group();
-  const frameLen = axleCount === 3 ? 4.2 : 2.9;
+  const frameLen = axleCount === 3 ? 4.35 : 3.05;
 
-  // Heavy cast steel bogie side-frames + bolster
-  const frame = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.44, frameLen), darkSteelMat);
-  frame.position.y = 0.62;
-  bogie.add(frame);
-
-  // Secondary helical coil spring dampers on sides
-  const springGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.36, 8);
+  // Open steel twin longitudinal side beams (leaving axles, springs & brake discs clearly visible!)
   for (const sx of [-1.05, 1.05]) {
-    const sp = new THREE.Mesh(springGeo, chromeSteelMat);
-    sp.position.set(sx, 0.88, 0);
-    bogie.add(sp);
+    const sideBeam = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.34, frameLen), forgedIronMat);
+    sideBeam.position.set(sx, 0.64, 0);
+    sideBeam.castShadow = true;
+    bogie.add(sideBeam);
+
+    // Secondary suspension twin helical coil spring dampers (stacked rings for realistic coil silhouette)
+    for (const sz of [-0.22, 0.22]) {
+      for (let r = 0; r < 4; r++) {
+        const coil = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.024, 6, 12), coilSpringMat);
+        coil.rotation.x = Math.PI / 2;
+        coil.position.set(sx, 0.78 + r * 0.075, sz);
+        bogie.add(coil);
+      }
+    }
   }
 
-  // Broad-gauge 1676mm wheelsets
-  const zOffsets = axleCount === 3 ? [-1.55, 0, 1.55] : [-1.05, 1.05];
+  // Front, center bolster & rear open cross-transoms
+  for (const tz of [-frameLen * 0.45, 0, frameLen * 0.45]) {
+    const transom = new THREE.Mesh(
+      new THREE.BoxGeometry(2.05, tz === 0 ? 0.3 : 0.18, tz === 0 ? 0.56 : 0.2),
+      darkSteelMat
+    );
+    transom.position.set(0, 0.66, tz);
+    bogie.add(transom);
+  }
+
+  // Broad-gauge 1676mm wheelsets with flanged LatheGeometry steel wheels, axle-boxes & ventilated brake discs!
+  const zOffsets = axleCount === 3 ? [-1.58, 0, 1.58] : [-1.08, 1.08];
   for (const zOff of zOffsets) {
     const wheelGroup = new THREE.Group();
     wheelGroup.position.set(0, 0.52, zOff);
@@ -99,15 +214,33 @@ function buildBogie(axleCount: 2 | 3, wheelsOut: THREE.Mesh[]): THREE.Group {
     const axle = new THREE.Mesh(sharedAxleGeo, darkSteelMat);
     wheelGroup.add(axle);
 
+    // Flanged Left & Right Wheels (mirrored so inner flanges hug the inner rail edges!)
     const leftWheel = new THREE.Mesh(sharedWheelGeo, chromeSteelMat);
-    leftWheel.position.x = -0.86;
+    leftWheel.position.x = -0.84;
+    leftWheel.castShadow = true;
     wheelGroup.add(leftWheel);
     wheelsOut.push(leftWheel);
 
     const rightWheel = new THREE.Mesh(sharedWheelGeo, chromeSteelMat);
-    rightWheel.position.x = 0.86;
+    rightWheel.position.x = 0.84;
+    rightWheel.rotation.y = Math.PI;
+    rightWheel.castShadow = true;
     wheelGroup.add(rightWheel);
     wheelsOut.push(rightWheel);
+
+    // Dual ventilated brake discs inboard of each wheel
+    for (const bx of [-0.52, 0.52]) {
+      const disc = new THREE.Mesh(sharedBrakeDiscGeo, brakeDiscMat);
+      disc.position.x = bx;
+      wheelGroup.add(disc);
+    }
+
+    // Outer primary axle-box housings + coil spring cups
+    for (const ax of [-1.08, 1.08]) {
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.26, 0.28), darkSteelMat);
+      box.position.set(ax, 0.52, zOff);
+      bogie.add(box);
+    }
 
     bogie.add(wheelGroup);
   }
@@ -162,195 +295,446 @@ function buildPantograph(): {
   upperArm.add(upperBarL, upperBarR);
   lowerArm.add(upperArm);
 
-  // Carbon contact collector bow (pan head)
-  const panHead = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.07, 0.26), chromeSteelMat);
-  panHead.position.set(0, 0.06, 1.72);
+  // Carbon contact collector bow (pan head) with twin strips & upturned contact horns
+  const panHead = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.055, 0.24), chromeSteelMat);
+  panHead.position.set(0, 0.055, 1.72);
+  for (const hz of [-0.08, 0.08]) {
+    const carbonStrip = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.032, 0.045), rubberMat);
+    carbonStrip.position.set(0, 0.036, hz);
+    panHead.add(carbonStrip);
+  }
+  for (const side of [-1, 1]) {
+    const horn = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.035, 0.08), pantoMat);
+    horn.position.set(side * 0.98, -0.04, 0);
+    horn.rotation.z = side * -0.45;
+    panHead.add(horn);
+  }
   upperArm.add(panHead);
 
   return { root, lowerArm, upperArm, panHead };
 }
 
-function buildCabInterior(loco: LocomotiveSpec, frontZ: number): {
+function buildCabInterior(loco: LocomotiveSpec, livery: LocoLivery, frontZ: number): {
   cabGroup: THREE.Group;
   speedNeedle: THREE.Object3D;
   bpNeedle: THREE.Object3D;
+  fpNeedle: THREE.Object3D;
+  bcNeedle: THREE.Object3D;
+  mrNeedle: THREE.Object3D;
   teNeedle: THREE.Object3D;
   throttleLever: THREE.Object3D;
+  reverserLever: THREE.Object3D;
   brakeLever: THREE.Object3D;
+  locoBrakeLever: THREE.Object3D;
   wiperLeft: THREE.Object3D;
   wiperRight: THREE.Object3D;
   kavachLedMesh: THREE.Mesh;
+  centerDisplay: LiveCanvasHandle;
+  kavachDisplay: LiveCanvasHandle;
 } {
   const cabGroup = new THREE.Group();
   // Positioned right inside the front cab facing -Z (forward along track)
   cabGroup.position.set(0, 2.25, frontZ + 1.55);
 
+  // Brushed & subtly weathered gunmetal PBR desk material (Color + Bump + Roughness)
+  const deskPbr = getCabDeskTextures(4);
   const deskMat = new THREE.MeshStandardMaterial({
-    color: '#1A2029',
-    roughness: 0.65,
-    metalness: 0.35,
+    color: '#FFFFFF',
+    map: deskPbr.map,
+    bumpMap: deskPbr.bumpMap,
+    bumpScale: 0.015,
+    roughnessMap: deskPbr.roughnessMap,
+    roughness: 0.82,
+    metalness: 0.46,
   });
   const panelMat = new THREE.MeshStandardMaterial({
-    color: '#0E131A',
-    roughness: 0.45,
-    metalness: 0.45,
+    color: '#D8DEE6',
+    map: deskPbr.map,
+    bumpMap: deskPbr.bumpMap,
+    bumpScale: 0.01,
+    roughness: 0.52,
+    metalness: 0.52,
   });
-  const wallMat = new THREE.MeshStandardMaterial({
-    color: '#28323F',
-    roughness: 0.78,
-    metalness: 0.15,
+  const cabFrameMat = new THREE.MeshStandardMaterial({
+    color: '#46505B',
+    roughness: 0.65,
+    metalness: 0.32,
+  });
+  const brassMat = new THREE.MeshStandardMaterial({
+    color: '#C99A3B',
+    roughness: 0.24,
+    metalness: 0.88,
+  });
+  const redGripMat = new THREE.MeshStandardMaterial({
+    color: '#991B1B',
+    roughness: 0.38,
+    metalness: 0.18,
+  });
+  const gaugeBezelMat = new THREE.MeshStandardMaterial({
+    color: '#CBD5E1',
+    roughness: 0.24,
+    metalness: 0.88,
+  });
+  const gaugeGlassMat = new THREE.MeshPhysicalMaterial({
+    color: '#E0F2FE',
+    roughness: 0.06,
+    metalness: 0.1,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.05,
+    transparent: true,
+    opacity: 0.16,
+    depthWrite: false,
   });
 
-  // Main angled loco pilot control desk
-  const desk = new THREE.Mesh(new THREE.BoxGeometry(2.85, 0.68, 0.88), deskMat);
-  desk.position.set(0, -0.35, -0.45);
+  // Main angled metallic loco pilot control desk (Reference Image 1 wrap-around cockpit!)
+  const desk = new THREE.Mesh(new THREE.BoxGeometry(3.02, 0.72, 1.04), deskMat);
+  desk.position.set(0, -0.36, -0.44);
   cabGroup.add(desk);
 
-  const upperDash = new THREE.Mesh(new THREE.BoxGeometry(2.85, 0.36, 0.56), panelMat);
-  upperDash.position.set(0, 0.08, -0.62);
-  upperDash.rotation.x = 0.42;
+  // Slanted instrument backing panel sits cleanly BEHIND all gauges/screens (front face at z = -0.74)
+  const upperDash = new THREE.Mesh(new THREE.BoxGeometry(3.0, 0.5, 0.18), panelMat);
+  upperDash.position.set(0, 0.21, -0.84);
+  upperDash.rotation.x = -0.24;
   cabGroup.add(upperDash);
 
-  // Cab left, right & center windshield mullions (framing the panoramic outside track view cleanly)
-  const pillarGeo = new THREE.BoxGeometry(0.11, 1.48, 0.14);
-  const leftPillar = new THREE.Mesh(pillarGeo, wallMat);
-  leftPillar.position.set(-1.38, 0.84, -0.84);
-  const rightPillar = new THREE.Mesh(pillarGeo, wallMat);
-  rightPillar.position.set(1.38, 0.84, -0.84);
-  const centerMullion = new THREE.Mesh(new THREE.BoxGeometry(0.065, 1.44, 0.1), wallMat);
-  centerMullion.position.set(0, 0.84, -0.86);
-  const roofHeader = new THREE.Mesh(new THREE.BoxGeometry(2.96, 0.24, 1.6), wallMat);
-  roofHeader.position.set(0, 1.56, -0.2);
+  // Dash top cowl glare shield sitting cleanly above the upper fascia
+  const glareShield = new THREE.Mesh(new THREE.BoxGeometry(3.04, 0.05, 0.36), deskMat);
+  glareShield.position.set(0, 0.45, -0.86);
+  cabGroup.add(glareShield);
+
+  // Subtle cockpit interior fill light so gauges, switch plate, metallic bezels & brass A-9/SA-9 handles read crisply
+  const cabLight = new THREE.PointLight('#F8FAFC', 0.95, 4.5);
+  cabLight.position.set(0.05, 0.85, 0.25);
+  cabGroup.add(cabLight);
+
+  // Cab left, right & center windshield mullions + full dark rubber window gaskets
+  const leftPillar = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.52, 0.16), cabFrameMat);
+  leftPillar.position.set(-1.26, 0.94, -0.92);
+  leftPillar.rotation.z = -0.14;
+  const rightPillar = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.52, 0.16), cabFrameMat);
+  rightPillar.position.set(1.26, 0.94, -0.92);
+  rightPillar.rotation.z = 0.14;
+  const centerMullion = new THREE.Mesh(new THREE.BoxGeometry(0.11, 1.48, 0.14), cabFrameMat);
+  centerMullion.position.set(-0.24, 0.94, -0.94);
+  const roofHeader = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.28, 1.7), cabFrameMat);
+  roofHeader.position.set(0, 1.64, -0.2);
+
+  // Heavy dark rubber windshield frame gaskets (top, bottom, center & side jambs!)
+  const gasketTop = new THREE.Mesh(new THREE.BoxGeometry(2.68, 0.065, 0.09), rubberMat);
+  gasketTop.position.set(0, 1.5, -0.94);
+  const gasketBot = new THREE.Mesh(new THREE.BoxGeometry(2.68, 0.065, 0.09), rubberMat);
+  gasketBot.position.set(0, 0.44, -0.94);
+  const gasketCenter = new THREE.Mesh(new THREE.BoxGeometry(0.15, 1.12, 0.09), rubberMat);
+  gasketCenter.position.set(-0.24, 0.97, -0.94);
+  const gasketLeft = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.16, 0.09), rubberMat);
+  gasketLeft.position.set(-1.17, 0.97, -0.93);
+  gasketLeft.rotation.z = -0.14;
+  const gasketRight = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.16, 0.09), rubberMat);
+  gasketRight.position.set(1.17, 0.97, -0.93);
+  gasketRight.rotation.z = 0.14;
+
   // Subtle forward nose apron visible just below the lower windshield sill
-  const noseApron = new THREE.Mesh(
-    new THREE.BoxGeometry(2.72, 0.14, 0.72),
-    new THREE.MeshStandardMaterial({ color: '#1F2937', roughness: 0.72, metalness: 0.3 })
-  );
-  noseApron.position.set(0, 0.08, -1.16);
-  // Subtle transparent windshield tint pane (never obscures tracks/signals)
+  const noseApron = new THREE.Mesh(new THREE.BoxGeometry(2.74, 0.14, 0.7), deskMat);
+  noseApron.position.set(0, 0.22, -1.24);
+  // Subtle physically reflective windshield glass pane (catches PMREM sky reflection!)
   const windshieldPane = new THREE.Mesh(
-    new THREE.PlaneGeometry(2.68, 1.32),
-    new THREE.MeshBasicMaterial({
+    new THREE.PlaneGeometry(2.58, 1.06),
+    new THREE.MeshPhysicalMaterial({
       color: '#BAE6FD',
+      roughness: 0.05,
+      metalness: 0.08,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
       transparent: true,
-      opacity: 0.07,
+      opacity: 0.11,
       depthWrite: false,
     })
   );
-  windshieldPane.position.set(0, 0.84, -0.86);
-  cabGroup.add(leftPillar, rightPillar, centerMullion, roofHeader, noseApron, windshieldPane);
+  windshieldPane.position.set(0, 0.96, -0.94);
+  cabGroup.add(
+    leftPillar,
+    rightPillar,
+    centerMullion,
+    roofHeader,
+    gasketTop,
+    gasketBot,
+    gasketCenter,
+    gasketLeft,
+    gasketRight,
+    noseApron,
+    windshieldPane
+  );
 
-  // Build 3 working illuminated gauges (Speedometer, BP/FP Pressure, Tractive Effort kN)
-  const makeGauge = (
-    x: number,
-    title: string,
-    unit: string,
-    maxVal: number,
-    step: number,
-    accent: string
-  ) => {
+  // ---- LEFT PANEL: 4 White-Faced Analog Pressure Gauges (BP, FP, BC, MR) with Metallic Bezels & Glass + Switch Row ----
+  const leftPanelGroup = new THREE.Group();
+  leftPanelGroup.position.set(-0.88, 0.19, -0.64);
+  leftPanelGroup.rotation.y = 0.22;
+  leftPanelGroup.rotation.x = -0.24;
+  cabGroup.add(leftPanelGroup);
+
+  const switchPlateTex = getCabSwitchPanelTexture(loco, livery);
+  const switchPlate = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.92, 0.44),
+    new THREE.MeshStandardMaterial({ map: switchPlateTex, roughness: 0.48, metalness: 0.42 })
+  );
+  leftPanelGroup.add(switchPlate);
+
+  const whiteBezelGeo = new THREE.TorusGeometry(0.089, 0.009, 8, 24);
+  const whiteGlassGeo = new THREE.CircleGeometry(0.086, 20);
+  const makeWhitePressureGauge = (x: number, label: string, maxVal: number) => {
+    const g = new THREE.Group();
+    g.position.set(x, 0.055, 0.014);
+    const dialTex = getWhitePressureDialTexture(label, maxVal);
+    const face = new THREE.Mesh(
+      new THREE.CircleGeometry(0.088, 22),
+      new THREE.MeshBasicMaterial({ map: dialTex })
+    );
+    g.add(face);
+    // Gleaming metallic bezel rim + reflective glass lens
+    const bezel = new THREE.Mesh(whiteBezelGeo, gaugeBezelMat);
+    bezel.position.z = 0.006;
+    g.add(bezel);
+    const lens = new THREE.Mesh(whiteGlassGeo, gaugeGlassMat);
+    lens.position.z = 0.011;
+    g.add(lens);
+
+    const pivot = new THREE.Group();
+    pivot.position.z = 0.007;
+    const needle = new THREE.Mesh(
+      new THREE.BoxGeometry(0.009, 0.066, 0.005),
+      new THREE.MeshBasicMaterial({ color: '#111827' })
+    );
+    needle.position.y = 0.026;
+    pivot.add(needle);
+    g.add(pivot);
+    leftPanelGroup.add(g);
+    return pivot;
+  };
+
+  const bpNeedle = makeWhitePressureGauge(-0.33, 'BP', 12);
+  const fpNeedle = makeWhitePressureGauge(-0.11, 'FP', 12);
+  const bcNeedle = makeWhitePressureGauge(0.11, 'BC', 12);
+  const mrNeedle = makeWhitePressureGauge(0.33, 'MR', 12);
+
+  // Tactile switch studs & indicator lamps across bottom of left panel
+  const switchColors = ['#CBD5E1', '#DC2626', '#1E293B', '#F59E0B', '#22C55E', '#CBD5E1', '#CBD5E1', '#DC2626'];
+  for (let i = 0; i < 8; i++) {
+    const sw = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.018, 0.02, 0.024, 10),
+      new THREE.MeshStandardMaterial({ color: switchColors[i], roughness: 0.32, metalness: 0.55 })
+    );
+    sw.rotation.x = Math.PI / 2;
+    sw.position.set(-0.39 + i * 0.112, -0.145, 0.015);
+    leftPanelGroup.add(sw);
+  }
+
+  // ---- CENTER DIGITAL DISPLAY (Speed Arc + 25.2 kV + kN + Status Pills) ----
+  const centerDisplay = createCenterCabDisplayCanvas();
+  const centerBezel = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.34, 0.04), darkSteelMat);
+  centerBezel.position.set(-0.14, 0.21, -0.68);
+  centerBezel.rotation.x = -0.24;
+  cabGroup.add(centerBezel);
+
+  const centerScreen = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.44, 0.3),
+    new THREE.MeshBasicMaterial({ map: centerDisplay.texture })
+  );
+  centerScreen.position.set(-0.14, 0.21, -0.658);
+  centerScreen.rotation.x = -0.24;
+  cabGroup.add(centerScreen);
+
+  // ---- CENTER-RIGHT TWIN ANALOG DIALS (Speed km/h & Tractive Effort kN with Metallic Bezels & Glass!) ----
+  const blackBezelGeo = new THREE.TorusGeometry(0.096, 0.01, 8, 24);
+  const blackGlassGeo = new THREE.CircleGeometry(0.093, 20);
+  const makeBlackAnalogGauge = (x: number, title: string, unit: string, maxVal: number, step: number, accent: string) => {
     const holder = new THREE.Group();
-    holder.position.set(x, 0.22, -0.52);
-    holder.rotation.x = -0.28;
+    holder.position.set(x, 0.25, -0.66);
+    holder.rotation.x = -0.24;
 
     const dialTex = getCabDialTexture(title, unit, maxVal, step, accent);
     const face = new THREE.Mesh(
-      new THREE.CircleGeometry(0.135, 24),
+      new THREE.CircleGeometry(0.095, 22),
       new THREE.MeshBasicMaterial({ map: dialTex })
     );
     holder.add(face);
 
+    const bezel = new THREE.Mesh(blackBezelGeo, gaugeBezelMat);
+    bezel.position.z = 0.006;
+    holder.add(bezel);
+    const lens = new THREE.Mesh(blackGlassGeo, gaugeGlassMat);
+    lens.position.z = 0.012;
+    holder.add(lens);
+
     const needlePivot = new THREE.Group();
     needlePivot.position.z = 0.008;
     const needle = new THREE.Mesh(
-      new THREE.BoxGeometry(0.012, 0.102, 0.006),
-      new THREE.MeshBasicMaterial({ color: accent })
+      new THREE.BoxGeometry(0.009, 0.072, 0.005),
+      new THREE.MeshBasicMaterial({ color: '#F8FAFC' })
     );
-    needle.position.y = 0.042;
+    needle.position.y = 0.028;
     needlePivot.add(needle);
     holder.add(needlePivot);
     cabGroup.add(holder);
     return needlePivot;
   };
 
-  const speedNeedle = makeGauge(0.45, 'SPEED', 'KM/H', Math.max(120, loco.maxSpeedKmh), 20, '#F59E0B');
-  const bpNeedle = makeGauge(0.8, 'BP AIR', 'KG/CM²', 6, 1, '#38BDF8');
-  const teNeedle = makeGauge(0.1, 'TRACTION', 'kN', Math.max(400, loco.maxTractiveEffortKn), 100, '#10B981');
+  const speedNeedle = makeBlackAnalogGauge(0.24, 'SPEED', 'km/h', Math.max(160, loco.maxSpeedKmh), 20, '#22C55E');
+  const teNeedle = makeBlackAnalogGauge(0.45, 'TRACTION', 'kN', Math.max(400, loco.maxTractiveEffortKn), 100, '#38BDF8');
 
-  // Authentic Glowing Kavach ATP DMI Display Screen on left-center console
-  const kavachBezel = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.3, 0.06), darkSteelMat);
-  kavachBezel.position.set(-0.36, 0.25, -0.56);
+  // Row of status indicator lamps under twin analog dials
+  const lampHex = ['#22C55E', '#38BDF8', '#F59E0B', '#FACC15', '#CBD5E1'];
+  for (let i = 0; i < lampHex.length; i++) {
+    const lamp = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.015, 0.015, 0.016, 10),
+      new THREE.MeshStandardMaterial({ color: lampHex[i], emissive: lampHex[i], emissiveIntensity: 0.65 })
+    );
+    lamp.rotation.x = Math.PI / 2 - 0.24;
+    lamp.position.set(0.18 + i * 0.08, 0.09, -0.62);
+    cabGroup.add(lamp);
+  }
+
+  // ---- RIGHT KAVACH DMI DISPLAY + EMERGENCY STOP MUSHROOM BUTTON (Image 1!) ----
+  const kavachDisplay = createKavachDmiCanvas();
+  const kavachBezel = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.32, 0.04), darkSteelMat);
+  kavachBezel.position.set(0.84, 0.21, -0.66);
+  kavachBezel.rotation.y = -0.14;
   kavachBezel.rotation.x = -0.24;
   cabGroup.add(kavachBezel);
 
   const kavachScreen = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.42, 0.26),
-    new THREE.MeshBasicMaterial({ map: getKavachDmiTexture() })
+    new THREE.PlaneGeometry(0.42, 0.28),
+    new THREE.MeshBasicMaterial({ map: kavachDisplay.texture })
   );
-  kavachScreen.position.set(-0.36, 0.25, -0.528);
+  kavachScreen.position.set(0.836, 0.21, -0.638);
+  kavachScreen.rotation.y = -0.14;
   kavachScreen.rotation.x = -0.24;
   cabGroup.add(kavachScreen);
 
   const kavachLedMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.06, 0.06),
-    new THREE.MeshBasicMaterial({ color: '#10B981' })
+    new THREE.CylinderGeometry(0.028, 0.032, 0.028, 12),
+    new THREE.MeshBasicMaterial({ color: '#DC2626' })
   );
-  kavachLedMesh.position.set(-0.19, 0.35, -0.524);
-  kavachLedMesh.rotation.x = -0.24;
+  kavachLedMesh.rotation.x = Math.PI / 2 - 0.24;
+  kavachLedMesh.position.set(1.13, 0.14, -0.6);
   cabGroup.add(kavachLedMesh);
 
-  // Animated Master Controller Throttle Lever (left hand)
+  // ---- DESK INTERACTIVE CONTROLS: Traction Notch Lever (0-8), Reverser, Dual Horn, Clipboard & Brass A-9 / SA-9 ----
+  // Slotted Traction/Reverser Quadrant Plate
+  const quadPlate = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.04, 0.36), darkSteelMat);
+  quadPlate.position.set(-0.18, 0.01, -0.24);
+  cabGroup.add(quadPlate);
+
+  // Animated Master Controller Throttle Lever (Notch 0..8)
   const throttleLever = new THREE.Group();
-  throttleLever.position.set(0.22, -0.02, -0.18);
-  const tStem = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.24, 8), chromeSteelMat);
-  tStem.position.y = 0.11;
-  const tHandle = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.026, 0.026, 0.14, 10),
-    new THREE.MeshStandardMaterial({ color: '#C81E1E', roughness: 0.4, metalness: 0.2 })
-  );
+  throttleLever.position.set(-0.3, 0.03, -0.24);
+  const tStem = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.22, 8), chromeSteelMat);
+  tStem.position.y = 0.1;
+  const tHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.13, 10), rubberMat);
   tHandle.rotation.z = Math.PI / 2;
-  tHandle.position.y = 0.23;
+  tHandle.position.y = 0.21;
   throttleLever.add(tStem, tHandle);
   cabGroup.add(throttleLever);
 
-  // Animated A9 Train Brake Lever (right hand)
-  const brakeLever = new THREE.Group();
-  brakeLever.position.set(0.95, -0.02, -0.18);
-  const bStem = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.22, 8), chromeSteelMat);
-  bStem.position.y = 0.1;
-  const bHandle = new THREE.Mesh(
-    new THREE.SphereGeometry(0.036, 10, 10),
-    new THREE.MeshStandardMaterial({ color: '#F59E0B', roughness: 0.35, metalness: 0.25 })
+  // Animated Reverser Handle (FWD / NEU / REV)
+  const reverserLever = new THREE.Group();
+  reverserLever.position.set(-0.05, 0.03, -0.24);
+  const rStem = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.18, 8), chromeSteelMat);
+  rStem.position.y = 0.08;
+  const rHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.1, 10), rubberMat);
+  rHandle.rotation.z = Math.PI / 2;
+  rHandle.position.y = 0.17;
+  reverserLever.add(rStem, rHandle);
+  cabGroup.add(reverserLever);
+
+  // Dual Horn Toggle Switches on Lower Left Desk
+  const hornPlate = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.03, 0.22), darkSteelMat);
+  hornPlate.position.set(-0.62, 0.01, -0.22);
+  cabGroup.add(hornPlate);
+  for (const hx of [-0.68, -0.56]) {
+    const hLever = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.014, 0.11, 8), rubberMat);
+    hLever.position.set(hx, 0.07, -0.22);
+    cabGroup.add(hLever);
+  }
+
+  // Timetable Clipboard on center-right desk (iconic authentic touch from Image 1!)
+  const clipBoard = new THREE.Mesh(
+    new THREE.BoxGeometry(0.26, 0.016, 0.34),
+    new THREE.MeshStandardMaterial({ color: '#78563A', roughness: 0.85 })
   );
-  bHandle.position.y = 0.22;
-  brakeLever.add(bStem, bHandle);
+  clipBoard.position.set(0.32, 0.012, -0.24);
+  clipBoard.rotation.y = 0.12;
+  const paper = new THREE.Mesh(
+    new THREE.BoxGeometry(0.22, 0.018, 0.29),
+    new THREE.MeshStandardMaterial({ color: '#E2E8F0', roughness: 0.9 })
+  );
+  paper.position.set(0.32, 0.015, -0.24);
+  paper.rotation.y = 0.12;
+  cabGroup.add(clipBoard, paper);
+
+  // Brass A-9 Train Brake Pedestal & Animated Handle (matching Reference Image 1!)
+  const a9Base = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 0.14, 14), brassMat);
+  a9Base.position.set(0.76, 0.07, -0.24);
+  cabGroup.add(a9Base);
+
+  const brakeLever = new THREE.Group();
+  brakeLever.position.set(0.76, 0.14, -0.24);
+  const bArm = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.016, 0.18, 10), brassMat);
+  bArm.rotation.z = -Math.PI / 2;
+  bArm.position.x = 0.09;
+  const bGrip = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.022, 0.11, 10), redGripMat);
+  bGrip.rotation.z = -Math.PI / 2;
+  bGrip.position.x = 0.18;
+  brakeLever.add(bArm, bGrip);
   cabGroup.add(brakeLever);
 
-  // Animated Twin Windshield Wipers (mounted at windshield base)
+  // Brass SA-9 Independent Loco Brake Pedestal & Animated Handle (matching Reference Image 1!)
+  const sa9Base = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.085, 0.13, 14), brassMat);
+  sa9Base.position.set(1.06, 0.065, -0.24);
+  cabGroup.add(sa9Base);
+
+  const locoBrakeLever = new THREE.Group();
+  locoBrakeLever.position.set(1.06, 0.13, -0.24);
+  const lbArm = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.015, 0.16, 10), brassMat);
+  lbArm.rotation.z = -Math.PI / 2;
+  lbArm.position.x = 0.08;
+  const lbGrip = new THREE.Mesh(new THREE.CylinderGeometry(0.019, 0.021, 0.1, 10), redGripMat);
+  lbGrip.rotation.z = -Math.PI / 2;
+  lbGrip.position.x = 0.16;
+  locoBrakeLever.add(lbArm, lbGrip);
+  cabGroup.add(locoBrakeLever);
+
+  // Dual Angled Windshield Wipers (mounted cleanly at windshield base)
   const makeWiper = (x: number) => {
     const pivot = new THREE.Group();
-    pivot.position.set(x, 0.34, -0.88);
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.56, 0.02), rubberMat);
-    arm.position.y = 0.28;
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.42, 0.018), rubberMat);
-    blade.position.set(0.03, 0.44, -0.01);
+    pivot.position.set(x, 0.45, -0.98);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.62, 0.02), rubberMat);
+    arm.position.y = 0.31;
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.46, 0.018), rubberMat);
+    blade.position.set(0.028, 0.48, -0.01);
     pivot.add(arm, blade);
     cabGroup.add(pivot);
     return pivot;
   };
-  const wiperLeft = makeWiper(-0.62);
-  const wiperRight = makeWiper(0.62);
+  const wiperLeft = makeWiper(-0.82);
+  const wiperRight = makeWiper(0.54);
 
   return {
     cabGroup,
     speedNeedle,
     bpNeedle,
+    fpNeedle,
+    bcNeedle,
+    mrNeedle,
     teNeedle,
     throttleLever,
+    reverserLever,
     brakeLever,
+    locoBrakeLever,
     wiperLeft,
     wiperRight,
     kavachLedMesh,
+    centerDisplay,
+    kavachDisplay,
   };
 }
 
@@ -364,22 +748,31 @@ export function buildLocomotiveMesh(
   const wheels: THREE.Mesh[] = [];
   const headlightMeshes: THREE.Mesh[] = [];
 
-  const sideTex = getLocoSideTexture(loco, livery, isSoftwareGl ? 1 : 4);
+  const sidePbr = getLocoSideTextures(loco, livery, isSoftwareGl ? 1 : 4);
+  const frontTex = getLocoFrontTexture(loco, livery, isSoftwareGl ? 1 : 4);
   const primaryMat = new THREE.MeshStandardMaterial({
     color: livery.primaryColor,
-    roughness: 0.42,
+    roughness: 0.38,
+    metalness: 0.32,
+  });
+  const frontFaceMat = new THREE.MeshStandardMaterial({
+    color: '#FFFFFF',
+    map: frontTex,
+    roughness: 0.4,
     metalness: 0.28,
   });
   const sideBodyMat = new THREE.MeshStandardMaterial({
     color: '#FFFFFF',
-    map: sideTex,
-    roughness: 0.44,
-    metalness: 0.25,
+    map: sidePbr.map,
+    bumpMap: sidePbr.bumpMap,
+    bumpScale: 0.035,
+    roughness: 0.42,
+    metalness: 0.28,
   });
   const roofMat = new THREE.MeshStandardMaterial({
     color: livery.roofColor,
-    roughness: 0.68,
-    metalness: 0.35,
+    roughness: 0.65,
+    metalness: 0.38,
   });
   const stripeMat = new THREE.MeshStandardMaterial({
     color: livery.stripeColor,
@@ -500,92 +893,187 @@ export function buildLocomotiveMesh(
       exhaust.position.set(0, 4.18, -1.6);
       sec.add(exhaust);
     } else {
-      // Iconic Indian Railways Electric Box-Cab (WAP-7, WAP-5, WAP-4, WAG-9, WAG-12B, WAG-7, WAM-4, EMU)
-      const mainBody = new THREE.Mesh(new THREE.BoxGeometry(3.06, 2.55, sectionLen - 1.5), bodyMaterials);
+      // Iconic Indian Railways Electric Loco (WAP-7, WAP-5, WAP-4, WAG-9, WAG-12B, etc.)
+      // Main carbody with PBR recessed cooling grille bump + raised 3D side vent louver frames
+      const mainBody = new THREE.Mesh(new THREE.BoxGeometry(3.06, 2.54, sectionLen - 2.2), bodyMaterials);
       mainBody.position.set(0, 2.7, 0);
+      mainBody.castShadow = true;
+      mainBody.receiveShadow = true;
       sec.add(mainBody);
 
-      // Chiseled angled cab noses on front & rear
-      const noseSlope = loco.bodyStyle === 'wap5' ? 0.28 : 0.16;
-      const frontCab = new THREE.Mesh(new THREE.BoxGeometry(3.02, 2.42, 0.95), primaryMat);
-      frontCab.position.set(0, 2.66, -hLen + 0.56);
-      frontCab.rotation.x = noseSlope;
-      sec.add(frontCab);
+      // Recessed 3D Dark-Mesh Side Cooling Grille Frames along both flanks
+      for (const sx of [-1.535, 1.535]) {
+        for (let gi = -2; gi <= 2; gi++) {
+          const grilleFrame = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.72, 1.22), darkSteelMat);
+          grilleFrame.position.set(sx, 3.22, gi * 2.1);
+          sec.add(grilleFrame);
+        }
+      }
 
-      const rearCab = new THREE.Mesh(new THREE.BoxGeometry(3.02, 2.42, 0.95), primaryMat);
-      rearCab.position.set(0, 2.66, hLen - 0.56);
-      rearCab.rotation.x = -noseSlope;
-      sec.add(rearCab);
+      // Chamfered, Sloped Aerodynamic Front & Rear Cab Noses sculpted via ExtrudeGeometry!
+      const frontNoseShell = new THREE.Mesh(sharedSlopedNoseGeo, primaryMat);
+      frontNoseShell.position.set(0, 1.44, -hLen + 1.15);
+      frontNoseShell.castShadow = true;
+      sec.add(frontNoseShell);
 
-      // Front & rear bold accent racing band wrap
-      const frontBand = new THREE.Mesh(new THREE.BoxGeometry(3.08, 0.34, 0.2), stripeMat);
-      frontBand.position.set(0, 2.15, -hLen + 0.12);
-      sec.add(frontBand);
+      // Sloped front nose livery fascia (Tricolor Flag + IR Red Crest + WAP-7 30215) flush on chamfered front slope
+      const frontFascia = new THREE.Mesh(new THREE.PlaneGeometry(2.74, 1.46), frontFaceMat);
+      frontFascia.position.set(0, 2.86, -hLen - 0.048);
+      frontFascia.rotation.y = Math.PI;
+      frontFascia.rotation.x = -0.208;
+      sec.add(frontFascia);
+
+      // Wrap-around accent livery bumper belt along sloped front nose peak (authentic WAP-7 red/WAG-9 yellow band)
+      const frontBelt = new THREE.Mesh(new THREE.BoxGeometry(2.94, 0.22, 0.1), stripeMat);
+      frontBelt.position.set(0, 2.15, -hLen - 0.145);
+      sec.add(frontBelt);
+
+      const rearNoseShell = new THREE.Mesh(sharedSlopedNoseGeo, primaryMat);
+      rearNoseShell.position.set(0, 1.44, hLen - 1.15);
+      rearNoseShell.rotation.y = Math.PI;
+      rearNoseShell.castShadow = true;
+      sec.add(rearNoseShell);
+
+      const rearFascia = new THREE.Mesh(new THREE.PlaneGeometry(2.74, 1.46), frontFaceMat);
+      rearFascia.position.set(0, 2.86, hLen + 0.048);
+      rearFascia.rotation.x = -0.208;
+      sec.add(rearFascia);
+
+      const rearBelt = new THREE.Mesh(new THREE.BoxGeometry(2.94, 0.22, 0.1), stripeMat);
+      rearBelt.position.set(0, 2.15, hLen + 0.145);
+      sec.add(rearBelt);
+
+      // Twin roof-mounted air horns & rear cattle guard
+      for (const hx of [-0.62, 0.62]) {
+        const hornBell = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.04, 0.36, 8), chromeSteelMat);
+        hornBell.rotation.x = Math.PI / 2;
+        hornBell.position.set(hx, 4.18, -hLen + 0.72);
+        sec.add(hornBell);
+      }
+
+      // Rear slatted steel cowcatcher
+      const rearGuard = new THREE.Mesh(new THREE.BoxGeometry(2.74, 0.52, 0.38), darkSteelMat);
+      rearGuard.position.set(0, 0.72, hLen + 0.14);
+      sec.add(rearGuard);
     }
 
-    // 3. Curved Roof Cladding & Dynamic Brake Resistor Grids / AC Pods
-    const roofDeck = new THREE.Mesh(new THREE.BoxGeometry(2.74, 0.24, sectionLen - 2.0), roofMat);
+    // 3. Curved Roof Cladding, Dynamic Brake Resistor Grids & 25kV HV Ceramic Insulators + Busbars!
+    const roofDeck = new THREE.Mesh(new THREE.BoxGeometry(2.74, 0.24, sectionLen - 2.2), roofMat);
     roofDeck.position.y = 4.06;
+    roofDeck.castShadow = true;
     sec.add(roofDeck);
 
     for (let r = -1; r <= 1; r++) {
-      const pod = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.22, 2.1), darkSteelMat);
+      const pod = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.22, 2.0), darkSteelMat);
       pod.position.set(0, 4.24, r * 3.1);
       sec.add(pod);
     }
 
-    // 4. Front Split Windshields (transparent so Cab Cam 1 sees cleanly forward!)
-    if (isFrontSection && loco.bodyStyle !== 'vandebharat') {
-      for (const wx of [-0.66, 0.66]) {
-        const ws = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.78, 0.08), glassMat);
-        ws.position.set(wx, 3.22, -hLen + 0.15);
-        ws.rotation.x = 0.16;
-        sec.add(ws);
+    if (loco.propulsion === 'electric' || loco.propulsion === 'emu') {
+      // Rooftop 25kV copper/steel HV busbar running lengthwise across porcelain insulators
+      const busbar = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.026, 0.026, sectionLen - 6.8, 8),
+        copperBusbarMat
+      );
+      busbar.rotation.x = Math.PI / 2;
+      busbar.position.set(0.68, 4.46, 0);
+      sec.add(busbar);
+      for (let iz = -hLen + 4.2; iz <= hLen - 4.2; iz += 2.6) {
+        const ins = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.28, 8), porcelainInsulatorMat);
+        ins.position.set(0.68, 4.3, iz);
+        sec.add(ins);
       }
     }
 
-    // 5. Twin-Beam Indian Railways Headlights + Marker Lights + Cowcatcher + Buffers + CBC Coupler
+    // 4. Front Split Windshields with Reflective Glass, Protective Grilles & Exterior Wipers (flush on sloped cab nose!)
+    if (isFrontSection && loco.bodyStyle !== 'vandebharat') {
+      const wsGroup = new THREE.Group();
+      wsGroup.position.set(0, 3.25, -hLen + 0.025);
+      wsGroup.rotation.x = 0.208;
+      sec.add(wsGroup);
+
+      for (const wx of [-0.66, 0.66]) {
+        const wsFrame = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.78, 0.06), rubberMat);
+        wsFrame.position.set(wx, 0, 0);
+        wsGroup.add(wsFrame);
+
+        const ws = new THREE.Mesh(new THREE.BoxGeometry(1.04, 0.66, 0.08), glassMat);
+        ws.position.set(wx, 0, -0.018);
+        wsGroup.add(ws);
+
+        // Protective steel stone-guard grille bars across windshield
+        for (let gy = -0.2; gy <= 0.21; gy += 0.2) {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(1.02, 0.022, 0.022), darkSteelMat);
+          bar.position.set(wx, gy, -0.068);
+          wsGroup.add(bar);
+        }
+
+        // Exterior windshield wiper arm
+        const extWiper = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.54, 0.024), rubberMat);
+        extWiper.position.set(wx + 0.14, -0.04, -0.082);
+        extWiper.rotation.z = -0.32;
+        wsGroup.add(extWiper);
+      }
+    }
+
+    // 5. Twin-Beam Indian Railways Headlights (with Chrome Bezels) + Marker Lights + Slatted Cattle Guard + Buffers + CBC Coupler & Hoses
     if (isFrontSection) {
-      const hlBox = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.36, 0.18), darkSteelMat);
-      hlBox.position.set(0, 2.55, -hLen + 0.02);
+      const hlBox = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.36, 0.16), darkSteelMat);
+      hlBox.position.set(0, 2.38, -hLen - 0.14);
       sec.add(hlBox);
 
-      for (const hx of [-0.24, 0.24]) {
-        const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.08, 12), headlightMat);
+      for (const hx of [-0.21, 0.21]) {
+        const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.08, 14), headlightMat);
         lamp.rotation.x = Math.PI / 2;
-        lamp.position.set(hx, 2.55, -hLen - 0.07);
+        lamp.position.set(hx, 2.38, -hLen - 0.21);
         sec.add(lamp);
         headlightMeshes.push(lamp);
+
+        const bezel = new THREE.Mesh(new THREE.TorusGeometry(0.115, 0.016, 6, 14), chromeSteelMat);
+        bezel.position.set(hx, 2.38, -hLen - 0.245);
+        sec.add(bezel);
       }
 
       // Red/White Marker Lights
-      for (const mx of [-1.18, 1.18]) {
+      for (const mx of [-1.14, 1.14]) {
         const mLamp = new THREE.Mesh(new THREE.SphereGeometry(0.08, 8, 8), markerRedMat);
-        mLamp.position.set(mx, 1.72, -hLen + 0.02);
+        mLamp.position.set(mx, 1.76, -hLen - 0.145);
         sec.add(mLamp);
       }
 
-      // Iconic Yellow/Black Striped Cattle Guard (Cowcatcher)
-      const cowcatcher = new THREE.Mesh(
-        new THREE.BoxGeometry(2.75, 0.62, 0.52),
-        new THREE.MeshStandardMaterial({ color: '#EAB308', roughness: 0.55, metalness: 0.45 })
-      );
-      cowcatcher.position.set(0, 0.68, -hLen - 0.14);
-      cowcatcher.rotation.x = 0.25;
-      sec.add(cowcatcher);
+      // Authentic Dark Steel Slatted Cattle Guard (Cowcatcher)
+      const cowcatcherTop = new THREE.Mesh(new THREE.BoxGeometry(2.84, 0.12, 0.52), darkSteelMat);
+      cowcatcherTop.position.set(0, 0.96, -hLen - 0.18);
+      const cowcatcherBot = new THREE.Mesh(new THREE.BoxGeometry(2.68, 0.1, 0.44), darkSteelMat);
+      cowcatcherBot.position.set(0, 0.42, -hLen - 0.28);
+      sec.add(cowcatcherTop, cowcatcherBot);
+      for (let cx = -1.2; cx <= 1.21; cx += 0.24) {
+        const slat = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.56, 0.06), darkSteelMat);
+        slat.position.set(cx, 0.69, -hLen - 0.26);
+        slat.rotation.x = 0.2;
+        sec.add(slat);
+      }
 
-      // Twin Buffers + Center Buffer Coupler (CBC)
+      // Twin Buffers + Detailed CBC Coupler Hook + Hanging BP/FP Air Brake Hoses
       for (const bx of [-0.98, 0.98]) {
         const buf = new THREE.Mesh(sharedBufferGeo, darkSteelMat);
-        buf.position.set(bx, 1.15, -hLen - 0.22);
+        buf.position.set(bx, 1.18, -hLen - 0.26);
         sec.add(buf);
       }
-      const cbc = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.3, 0.55), darkSteelMat);
-      cbc.position.set(0, 1.12, -hLen - 0.28);
-      sec.add(cbc);
+      const cbc = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.28, 0.56), darkSteelMat);
+      cbc.position.set(0, 1.15, -hLen - 0.3);
+      const cbcHook = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.032, 6, 12), forgedIronMat);
+      cbcHook.position.set(0, 1.06, -hLen - 0.56);
+      sec.add(cbc, cbcHook);
+      for (const hx of [-0.42, 0.42]) {
+        const hose = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.44, 6), rubberMat);
+        hose.position.set(hx, 0.96, -hLen - 0.28);
+        hose.rotation.z = hx > 0 ? -0.18 : 0.18;
+        sec.add(hose);
+      }
     }
 
-    // 6. Bogies (Co-Co 3-axle or Bo-Bo 2-axle)
+    // 6. Open-Frame Bogies (Co-Co 3-axle or Bo-Bo 2-axle) with Flanged LatheGeometry Wheels & Brake Discs
     const axleCount: 2 | 3 = loco.wheelArrangement.includes('Co') ? 3 : 2;
     const bogieOffset = sectionLen * 0.29;
     const frontBogie = buildBogie(axleCount, wheels);
@@ -646,26 +1134,30 @@ export function buildLocomotiveMesh(
   flasherMesh.position.set(0, 4.3, -halfLen + 1.5);
   group.add(flasherMesh);
 
-  // Volumetric Twin-Beam Headlight Cone (visible at dusk/night & fog)
-  const coneGeo = new THREE.ConeGeometry(4.2, 46, 16, 1, true);
-  coneGeo.rotateX(-Math.PI / 2);
-  coneGeo.translate(0, 0, -23);
-  const headlightCone = new THREE.Mesh(
-    coneGeo,
-    new THREE.MeshBasicMaterial({
-      color: '#FEF3C7',
-      transparent: true,
-      opacity: 0.0,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-    })
-  );
-  headlightCone.position.set(0, 2.4, -halfLen - 0.1);
+  // Twin Volumetric Headlight Beam Cones (originating from left & right circular headlamps)
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: '#FEF3C7',
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+  const leftBeamGeo = new THREE.ConeGeometry(2.6, 44, 14, 1, true);
+  leftBeamGeo.rotateX(-Math.PI / 2);
+  leftBeamGeo.translate(-0.21, 0, -22);
+  const rightBeamGeo = new THREE.ConeGeometry(2.6, 44, 14, 1, true);
+  rightBeamGeo.rotateX(-Math.PI / 2);
+  rightBeamGeo.translate(0.21, 0, -22);
+
+  const headlightCone = new THREE.Mesh(leftBeamGeo, beamMat);
+  const rightCone = new THREE.Mesh(rightBeamGeo, beamMat);
+  headlightCone.add(rightCone);
+  headlightCone.position.set(0, 2.38, -halfLen - 0.22);
   group.add(headlightCone);
 
   // Detailed 3D Loco Pilot Cab Interior for Camera 1
-  const cab = buildCabInterior(loco, -halfLen);
+  const cab = buildCabInterior(loco, livery, -halfLen);
   group.add(cab.cabGroup);
 
   return {
@@ -807,25 +1299,32 @@ export function buildCoachMesh(
         }
       : coach;
 
-    const { map, emissiveMap } = getCoachSideTextures(effectiveCoach, false, isSoftwareGl ? 1 : 4);
+    const { map, bumpMap, roughnessMap, emissiveMap } = getCoachSideTextures(
+      effectiveCoach,
+      false,
+      isSoftwareGl ? 1 : 4
+    );
     bodyMaterial = new THREE.MeshStandardMaterial({
       color: '#FFFFFF',
       map,
+      bumpMap,
+      bumpScale: 0.038,
+      roughnessMap,
+      roughness: 1.0,
+      metalness: 0.32,
       emissive: new THREE.Color('#FFDF9E'),
       emissiveMap,
       emissiveIntensity: 0.0, // boosted at dusk/night!
-      roughness: 0.42,
-      metalness: 0.25,
     });
     const endMat = new THREE.MeshStandardMaterial({
       color: effectiveCoach.primaryColor,
-      roughness: 0.5,
-      metalness: 0.25,
+      roughness: 0.48,
+      metalness: 0.28,
     });
     const roofMat = new THREE.MeshStandardMaterial({
       color: effectiveCoach.roofColor,
-      roughness: 0.65,
-      metalness: 0.3,
+      roughness: 0.62,
+      metalness: 0.34,
     });
 
     const body = new THREE.Mesh(
@@ -833,6 +1332,8 @@ export function buildCoachMesh(
       [bodyMaterial, bodyMaterial, roofMat, darkSteelMat, endMat, endMat]
     );
     body.position.y = 2.62;
+    body.castShadow = true;
+    body.receiveShadow = true;
     group.add(body);
 
     // Curved roof crown + HVAC AC units
@@ -841,15 +1342,28 @@ export function buildCoachMesh(
     group.add(crown);
 
     if (coach.category === 'passenger') {
+      // Roof HVAC pods
       for (const az of [-len * 0.26, len * 0.26]) {
-        const acPod = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.18, 2.4), darkSteelMat);
+        const acPod = new THREE.Mesh(new THREE.BoxGeometry(1.72, 0.18, 2.4), darkSteelMat);
         acPod.position.set(0, 4.12, az);
         group.add(acPod);
       }
-      // Vestibule accordion gangway bellows connecting coaches
-      const frontGangway = new THREE.Mesh(new THREE.BoxGeometry(1.65, 2.25, 0.55), rubberMat);
-      frontGangway.position.set(0, 2.52, -halfLen - 0.05);
-      group.add(frontGangway);
+      // Detailed Underframe Battery Boxes, Air Tanks & Underslung HVAC Equipment (between FIAT bogies!)
+      const batteryBox = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.56, 2.6), forgedIronMat);
+      batteryBox.position.set(0, 0.84, -1.8);
+      const acEquipmentBox = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.52, 2.8), darkSteelMat);
+      acEquipmentBox.position.set(0, 0.86, 1.9);
+      const airTank = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 1.8, 10), darkSteelMat);
+      airTank.rotation.x = Math.PI / 2;
+      airTank.position.set(0.85, 0.84, 0.1);
+      group.add(batteryBox, acEquipmentBox, airTank);
+
+      // Ribbed Rubber Accordion Vestibule Gangway Bellows between coaches
+      for (let gi = 0; gi < 3; gi++) {
+        const rib = new THREE.Mesh(new THREE.BoxGeometry(1.66, 2.28, 0.14), rubberMat);
+        rib.position.set(0, 2.52, -halfLen - 0.18 + gi * 0.17);
+        group.add(rib);
+      }
     }
   }
 

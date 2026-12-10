@@ -33,21 +33,27 @@ export interface TrainPhysicsState {
   vcbClosed: boolean;
   sanderActive: boolean;
   headlightOn: boolean;
+  headlightMode: 'high' | 'dim' | 'off';
+  markerLightsOn: boolean;
   flasherOn: boolean;
   wipersOn: boolean;
   hornActive: boolean;
   bellActive: boolean;
+  doorsOpen: boolean;
+  vcdAckTimeSec: number;
 
   // Twin-pipe air brake pressures (kg/cm^2)
   feedPipeKgCm2: number; // nominal 6.0
   brakePipeFrontKgCm2: number; // nominal 5.0
   brakePipeRearKgCm2: number; // lags front along rake length
   brakeCylinderKgCm2: number; // 0..3.8
+  mainReservoirKgCm2: number; // nominal 8.5..9.5
 
   // Traction & adhesion telemetry
   tractiveEffortKn: number;
   brakingForceKn: number;
   wheelSlip: boolean;
+  electricPowerCut: boolean;
   dieselRpm: number; // 315..1050 for diesel locos
   exhaustDensity: number; // 0..1
 
@@ -63,6 +69,16 @@ export interface TrainPhysicsState {
   nextStationCode: string;
   nextStationDistM: number;
   etaSeconds: number;
+  nearestStopStationName: string;
+  nearestStopStationCode: string;
+  nearestStopDeltaM: number; // signed distance to nearest platform stop marker
+  atPlatform: boolean;
+  stationArrived: boolean; // true when stopped (< 0.5 km/h) within ±25m of unserviced platform STOP MARKER
+  arrivedStationName: string;
+  arrivedStationCode: string;
+  arrivedStopIndex: number;
+  targetStopIndex: number;
+  servicedStopCodes: string[];
   inNeutralSection: boolean;
   neutralSectionDistM: number;
   neutralSectionWarning: boolean;
@@ -84,13 +100,87 @@ export interface TrainPhysicsState {
   reachedDestination: boolean;
 }
 
+export function isElectricLoco(loco: LocomotiveSpec): boolean {
+  return loco.propulsion === 'electric' || loco.propulsion === 'emu';
+}
+
+export function hasElectricTractionPower(state: TrainPhysicsState, loco: LocomotiveSpec): boolean {
+  if (!isElectricLoco(loco)) return true;
+  return state.pantographRaised && state.pantographHeight > 0.85 && state.vcbClosed && !state.inNeutralSection;
+}
+
+function getNextScheduledStopIndex(
+  corridor: RouteCorridor,
+  distanceM: number,
+  servicedStopCodes: string[],
+  currentTargetIdx: number
+): number {
+  // Prefer real scheduled stations (non-procedural) after origin; fall back to destination
+  for (let i = Math.max(0, currentTargetIdx); i < corridor.stops.length; i++) {
+    const st = corridor.stops[i];
+    if (st.isProceduralHalt) continue;
+    if (servicedStopCodes.includes(st.station.code)) continue;
+    if (i > 0 && distanceM > st.distanceM + 220) continue;
+    if (i === 0 && distanceM > 120) continue;
+    return i;
+  }
+  return corridor.stops.length - 1;
+}
+
+export function toggleDoorsAtStation(
+  prev: TrainPhysicsState,
+  corridor: RouteCorridor
+): TrainPhysicsState {
+  // Doors remain locked when train is moving >= 5 km/h
+  if (prev.speedKmh >= 5) return prev;
+  const next: TrainPhysicsState = {
+    ...prev,
+    servicedStopCodes: [...prev.servicedStopCodes],
+  };
+
+  // Toggle doors (unlocking & opening when stopped at platform)
+  next.doorsOpen = !next.doorsOpen;
+
+  if (next.doorsOpen && next.stationArrived && next.arrivedStopIndex >= 0) {
+    const arrivedStop = corridor.stops[next.arrivedStopIndex];
+    if (arrivedStop && !next.servicedStopCodes.includes(arrivedStop.station.code)) {
+      next.servicedStopCodes.push(arrivedStop.station.code);
+      if (next.arrivedStopIndex > 0) {
+        next.stationsPassed = Math.max(next.stationsPassed, next.servicedStopCodes.length - 1);
+      }
+    }
+    next.stationArrived = false;
+    next.arrivedStopIndex = -1;
+
+    // Advance route target to the next scheduled station (e.g. Agra Cantt)
+    const nextIdx = getNextScheduledStopIndex(
+      corridor,
+      next.distanceM,
+      next.servicedStopCodes,
+      Math.min(corridor.stops.length - 1, Math.max(1, prev.arrivedStopIndex + 1))
+    );
+    next.targetStopIndex = nextIdx;
+    const targetStop = corridor.stops[nextIdx] ?? corridor.stops[corridor.stops.length - 1];
+    next.nextStationName = targetStop.station.name;
+    next.nextStationCode = targetStop.station.code;
+    next.nextStationDistM = Math.max(0, targetStop.distanceM - next.distanceM);
+
+    // If the train just arrived & opened doors at the final destination station, complete run cleanly
+    if (prev.arrivedStopIndex === corridor.stops.length - 1) {
+      next.reachedDestination = true;
+    }
+  }
+
+  return next;
+}
+
 export function createInitialPhysicsState(
   config: RakeConfig,
   corridor: RouteCorridor
 ): TrainPhysicsState {
   const loco = getLocoById(config.locoId);
-  const isElectric = loco.propulsion === 'electric' || loco.propulsion === 'emu';
-  const nextStop = corridor.stops[1] ?? corridor.stops[0];
+  const isElectric = isElectricLoco(loco);
+  const firstStop = corridor.stops[0];
   const firstSignal = corridor.signals[0];
 
   return {
@@ -109,19 +199,25 @@ export function createInitialPhysicsState(
     vcbClosed: isElectric,
     sanderActive: false,
     headlightOn: true,
+    headlightMode: 'high',
+    markerLightsOn: true,
     flasherOn: false,
     wipersOn: false,
     hornActive: false,
     bellActive: false,
+    doorsOpen: false,
+    vcdAckTimeSec: 0,
 
     feedPipeKgCm2: 6.0,
     brakePipeFrontKgCm2: 4.78,
     brakePipeRearKgCm2: 4.78,
     brakeCylinderKgCm2: 0.45,
+    mainReservoirKgCm2: 9.2,
 
     tractiveEffortKn: 0,
     brakingForceKn: 0,
     wheelSlip: false,
+    electricPowerCut: false,
     dieselRpm: loco.propulsion === 'diesel' ? 315 : 0,
     exhaustDensity: loco.propulsion === 'diesel' ? 0.15 : 0,
 
@@ -132,10 +228,20 @@ export function createInitialPhysicsState(
     nextSignalAspect: firstSignal ? firstSignal.baseAspect : 'GREEN',
     nextSignalDistM: firstSignal ? firstSignal.distanceM : 1200,
     nextSignalLabel: firstSignal ? firstSignal.label : 'STARTER',
-    nextStationName: nextStop.station.name,
-    nextStationCode: nextStop.station.code,
-    nextStationDistM: nextStop.distanceM,
+    nextStationName: firstStop.station.name,
+    nextStationCode: firstStop.station.code,
+    nextStationDistM: 0,
     etaSeconds: 0,
+    nearestStopStationName: corridor.origin.name,
+    nearestStopStationCode: corridor.origin.code,
+    nearestStopDeltaM: 0,
+    atPlatform: true,
+    stationArrived: true,
+    arrivedStationName: corridor.origin.name,
+    arrivedStationCode: corridor.origin.code,
+    arrivedStopIndex: 0,
+    targetStopIndex: 0,
+    servicedStopCodes: [],
     inNeutralSection: false,
     neutralSectionDistM: corridor.neutralSections[0]?.startM ?? 99999,
     neutralSectionWarning: false,
@@ -234,11 +340,20 @@ export function stepTrainPhysics(
     next.vcbTrippedWarning = false;
   }
 
-  // Smooth throttle response (diesels spool slower than 3-phase IGBT electrics)
-  const targetThrottle = next.throttleNotch / 8;
-  const spoolRate = loco.propulsion === 'diesel' ? 0.55 : 1.6;
-  next.throttleFraction += (targetThrottle - next.throttleFraction) * Math.min(1, dt * spoolRate);
-  if (Math.abs(next.throttleFraction - targetThrottle) < 0.005) next.throttleFraction = targetThrottle;
+  // Strict VCB & Pantograph power cutoff on electric locomotives:
+  // When VCB is OPEN or Pantograph is DOWN (or in Neutral Section), immediately cut throttle acceleration to 0!
+  const electricPowerOk = hasElectricTractionPower(next, loco);
+  next.electricPowerCut = isElectric && !electricPowerOk;
+
+  // Smooth throttle response (diesels spool slower than 3-phase IGBT electrics; immediately zeroed on electric power cut)
+  const targetThrottle = next.electricPowerCut ? 0 : next.throttleNotch / 8;
+  if (next.electricPowerCut) {
+    next.throttleFraction = 0;
+  } else {
+    const spoolRate = loco.propulsion === 'diesel' ? 0.55 : 1.6;
+    next.throttleFraction += (targetThrottle - next.throttleFraction) * Math.min(1, dt * spoolRate);
+    if (Math.abs(next.throttleFraction - targetThrottle) < 0.005) next.throttleFraction = targetThrottle;
+  }
 
   // Diesel RPM & exhaust smoke density
   if (loco.propulsion === 'diesel') {
@@ -349,6 +464,15 @@ export function stepTrainPhysics(
   const targetFp = recharging ? 5.65 : 6.0;
   next.feedPipeKgCm2 += (targetFp - next.feedPipeKgCm2) * Math.min(1, dt * 1.4);
 
+  // Main Reservoir (MR) compressor pressure 8.5..9.5 kg/cm^2 (dips during recharging & horn)
+  const targetMr = recharging || next.hornActive ? 8.6 : 9.3;
+  next.mainReservoirKgCm2 += (targetMr - next.mainReservoirKgCm2) * Math.min(1, dt * 0.75);
+
+  // Auto-lock passenger doors when rolling above 4 km/h
+  if (Math.abs(next.speedMs) * 3.6 > 4 && next.doorsOpen) {
+    next.doorsOpen = false;
+  }
+
   // Average BP reduction drives brake cylinder pressure across the rake (0..3.8 kg/cm^2)
   const avgBp = (next.brakePipeFrontKgCm2 + next.brakePipeRearKgCm2) * 0.5;
   const bpDrop = Math.max(0, 5.0 - avgBp);
@@ -356,11 +480,11 @@ export function stepTrainPhysics(
   const locoBrakeCyl = next.locoBrakeSA9 * 3.5;
   next.brakeCylinderKgCm2 = Math.max(trainBrakeCyl, locoBrakeCyl);
 
-  // Traction eligibility
+  // Traction eligibility (requires raised pantograph & closed VCB on electric locos)
   const powerAvailable =
     next.reverser !== 0 &&
     kavachAutoBrake < 0.8 &&
-    (!isElectric || (next.pantographHeight > 0.88 && next.vcbClosed && !inNeutral));
+    !next.electricPowerCut;
 
   const rawTeKn = powerAvailable
     ? computeLocomotiveMaxTractiveEffortKn(loco, next.speedMs, next.throttleFraction, config.pushPullRearLoco)
@@ -450,19 +574,53 @@ export function stepTrainPhysics(
     next.maxSpeedReachedKmh = next.speedKmh;
   }
 
-  // Next station distance, count, ETA, and destination arrival
-  let passedCount = 0;
-  let nextStop = corridor.stops[corridor.stops.length - 1];
-  for (let i = 1; i < corridor.stops.length; i++) {
+  // Nearest station stop marker delta (for Stop Marker Alignment Gauge & ±25m Station Stop Detection!)
+  let closestStop = corridor.stops[0];
+  let closestStopIdx = 0;
+  let bestAbsDelta = Infinity;
+  for (let i = 0; i < corridor.stops.length; i++) {
     const st = corridor.stops[i];
-    if (next.distanceM > st.distanceM + 220) {
-      passedCount++;
-    } else {
-      nextStop = st;
-      break;
+    const absD = Math.abs(st.distanceM - next.distanceM);
+    if (absD < bestAbsDelta) {
+      bestAbsDelta = absD;
+      closestStop = st;
+      closestStopIdx = i;
     }
   }
-  next.stationsPassed = passedCount;
+  next.nearestStopStationName = closestStop.station.name;
+  next.nearestStopStationCode = closestStop.station.code;
+  next.nearestStopDeltaM = Math.round(closestStop.distanceM - next.distanceM);
+  next.atPlatform = bestAbsDelta < Math.max(160, closestStop.platformLengthM * 0.55);
+
+  // Station Stop Detection: speed < 0.5 km/h within ±25 meters of an unserviced platform STOP MARKER
+  const alreadyServiced = next.servicedStopCodes.includes(closestStop.station.code);
+  if (bestAbsDelta <= 25 && next.speedKmh < 0.5 && !alreadyServiced) {
+    next.stationArrived = true;
+    next.arrivedStationName = closestStop.station.name;
+    next.arrivedStationCode = closestStop.station.code;
+    next.arrivedStopIndex = closestStopIdx;
+  } else {
+    next.stationArrived = false;
+    next.arrivedStopIndex = -1;
+  }
+
+  // Scheduled Next Station target, passed count, distance & ETA
+  let passedCount = 0;
+  for (let i = 1; i < corridor.stops.length; i++) {
+    if (next.distanceM > corridor.stops[i].distanceM + 220) {
+      passedCount++;
+    }
+  }
+  next.stationsPassed = Math.max(passedCount, Math.max(0, next.servicedStopCodes.length - 1));
+
+  const activeTargetIdx = getNextScheduledStopIndex(
+    corridor,
+    next.distanceM,
+    next.servicedStopCodes,
+    next.targetStopIndex
+  );
+  next.targetStopIndex = activeTargetIdx;
+  const nextStop = corridor.stops[activeTargetIdx] ?? corridor.stops[corridor.stops.length - 1];
   next.nextStationName = nextStop.station.name;
   next.nextStationCode = nextStop.station.code;
   next.nextStationDistM = Math.max(0, nextStop.distanceM - next.distanceM);

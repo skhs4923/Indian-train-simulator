@@ -11,17 +11,17 @@ const KEY_GROUPS = [
     title: 'Traction & Power',
     keys: [
       ['W / S', 'Throttle Notch Up / Down (0 to 8)'],
-      ['R / F', 'Reverser Forward / Neutral / Reverse'],
+      ['R', 'Cycle Reverser (Forward / Neutral / Reverse)'],
       ['P', 'Raise / Lower 25kV AC Pantograph'],
       ['V', 'Close / Open VCB (Open before Neutral Sections!)'],
-      ['X', 'Hold / Toggle Track Sander (Regain wheel-slip adhesion)'],
+      ['X', 'Toggle Track Sander (Regain wheel-slip adhesion)'],
     ],
   },
   {
     title: 'Twin-Pipe Air & Dynamic Brakes',
     keys: [
-      ['A / D', 'Apply / Release Train Brake A9 (BP 5.0 kg/cm²)'],
-      ['Q / E', 'Apply / Release Independent Loco Brake SA9'],
+      ['A / D', 'Apply / Release Train Brake A-9 (BP 5.0 kg/cm²)'],
+      ['Q / E', 'Apply / Release Independent Loco Brake SA-9'],
       ['Backspace', 'Emergency Brake Dump (BP → 0.0 kg/cm²)'],
     ],
   },
@@ -29,16 +29,16 @@ const KEY_GROUPS = [
     title: 'Safety, Signals & Cab Systems',
     keys: [
       ['Spacebar', 'Dual-Tone Indian Railways Air Horn (Whistle at W/L)'],
-      ['B', 'Toggle Roof Amber Flasher / Warning Bell'],
-      ['L', 'Toggle Twin-Beam Locomotive Headlights'],
-      ['K', 'Toggle Cab Windshield Wipers'],
+      ['F', 'Open / Close Passenger Doors (when speed < 5 km/h)'],
+      ['L / M', 'Cycle Headlight (High/Dim/Off) · Toggle Marker Lights'],
+      ['B / K / G', 'Amber Flasher · Windshield Wipers · VCD Reset'],
     ],
   },
   {
     title: 'Cameras & Windows Desktop',
     keys: [
-      ['C or 1–5', 'Cycle / Select Camera (1 Cab, 2 Chase, 3 Roof, 4 Coach, 5 Drone)'],
-      ['Mouse Drag / Wheel', 'Orbit & Zoom Exterior / Drone Camera'],
+      ['C or 1–5', '1 Cab · 2 Chase · 3 Roof/OHE · 4 Station/Platform · 5 Coach'],
+      ['Mouse Drag / Wheel', 'Orbit & Zoom Exterior Chase Camera'],
       ['F1', 'Toggle Loco Pilot HUD for clean screenshots'],
       ['H / Esc', 'Toggle Keyboard Help / Pause & Route Menu'],
     ],

@@ -22,6 +22,7 @@ class IndianRailwaysSoundEngine {
   private lastBpFront = 5.0;
   private lastKavachBeepTime = 0;
   private muted = false;
+  private masterVolume = 0.25;
   private initialized = false;
 
   public unlock(): void {
@@ -38,9 +39,19 @@ class IndianRailwaysSoundEngine {
     try {
       const ctx = new AudioCtx();
       this.ctx = ctx;
+
+      // Dynamics soft-limiter before speakers guarantees horns & traction audio never clip
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -10;
+      limiter.knee.value = 12;
+      limiter.ratio.value = 8;
+      limiter.attack.value = 0.005;
+      limiter.release.value = 0.15;
+      limiter.connect(ctx.destination);
+
       const master = ctx.createGain();
-      master.gain.value = this.muted ? 0 : 0.36;
-      master.connect(ctx.destination);
+      master.gain.value = this.muted ? 0 : this.masterVolume;
+      master.connect(limiter);
       this.masterGain = master;
 
       // White noise buffer for rail-joint clatter, air brake hiss, and sander grit
@@ -132,10 +143,24 @@ class IndianRailwaysSoundEngine {
   }
 
   public setMuted(muted: boolean): void {
+    if (this.muted === muted) return;
     this.muted = muted;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.36, this.ctx.currentTime, 0.05);
+      this.masterGain.gain.setTargetAtTime(muted ? 0 : this.masterVolume, this.ctx.currentTime, 0.04);
     }
+  }
+
+  public setVolume(volume: number): void {
+    const clamped = Math.max(0, Math.min(1, volume));
+    if (Math.abs(this.masterVolume - clamped) < 0.002) return;
+    this.masterVolume = clamped;
+    if (this.masterGain && this.ctx && !this.muted) {
+      this.masterGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.04);
+    }
+  }
+
+  public getVolume(): number {
+    return this.masterVolume;
   }
 
   public playAirBrakeHiss(intensity = 0.5): void {
@@ -233,8 +258,8 @@ class IndianRailwaysSoundEngine {
       this.dieselGain?.gain.setTargetAtTime(0.08 + rpmNorm * 0.16, now, 0.1);
     }
 
-    // 2. Dual-Tone Indian Railways Air Horn
-    const hornTarget = state.hornActive ? 0.34 : 0;
+    // 2. Dual-Tone Indian Railways Air Horn (balanced gain prevents clipping)
+    const hornTarget = state.hornActive ? 0.26 : 0;
     this.hornGain?.gain.setTargetAtTime(hornTarget, now, 0.03);
 
     // 3. Rhythmic Broad-Gauge Rail-Joint Clatter every 13m of travel

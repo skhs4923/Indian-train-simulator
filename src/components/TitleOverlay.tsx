@@ -122,7 +122,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
       {/* Bottom Safe-Margin Single Flat Borderless Control Hint */}
       <div className="relative z-10 flex flex-wrap items-center justify-between gap-4 text-xs font-medium text-slate-300 hud-stroke font-mono-num">
         <div>
-          W/S Throttle · A/D Train Brake · Q/E Loco Brake · R/F Reverser · P Pantograph · V VCB · X Sander · Space Horn · 1–5 Camera · F1 HUD
+          W/S Throttle · A/D Train Brake · Q/E Loco Brake · R Reverser · F Doors · P Pantograph · V VCB · Space Horn · 1–5 Camera · F1 HUD
         </div>
         <div className="text-slate-400">
           19 Zones · 300+ Real Stations · Twin-Pipe Air Brakes &amp; Kavach ATP

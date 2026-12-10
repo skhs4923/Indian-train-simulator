@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   getCoachById,
   getLivery,
@@ -28,7 +27,7 @@ import {
   buildStationGroup,
   createTrackSceneryWindow,
 } from './sceneryBuilder';
-import { getTerrainTexture } from './textures';
+import { getTerrainTextures } from './textures';
 import { soundEngine } from '../audio/soundEngine';
 
 // Detect software WebGL (SwiftShader / llvmpipe / WARP) via GPU renderer string only
@@ -54,11 +53,110 @@ const _smoothCamPos = new THREE.Vector3(11, 5.5, 16);
 const _smoothCamLook = new THREE.Vector3(0, 2.5, -10);
 const _dummy = new THREE.Object3D();
 const _skyColor = new THREE.Color();
+const _zenithColor = new THREE.Color();
+const _horizonColor = new THREE.Color();
 const _sunColor = new THREE.Color();
 const _groundColor = new THREE.Color();
+const _sunDir = new THREE.Vector3();
 const _localVec = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+const SKY_DOME_VERT = /* glsl */ `
+  varying vec3 vWorldDir;
+  void main() {
+    vWorldDir = normalize(position);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const SKY_DOME_FRAG = /* glsl */ `
+  uniform vec3 uZenithColor;
+  uniform vec3 uHorizonColor;
+  uniform vec3 uGroundColor;
+  uniform vec3 uSunColor;
+  uniform vec3 uSunDir;
+  uniform float uSunStrength;
+  varying vec3 vWorldDir;
+
+  void main() {
+    vec3 dir = normalize(vWorldDir);
+    float y = dir.y;
+
+    // Smooth Rayleigh zenith-to-horizon atmospheric gradient
+    float upperT = pow(clamp(y, 0.0, 1.0), 0.52);
+    vec3 skyCol = mix(uHorizonColor, uZenithColor, upperT);
+
+    // Subtle lower horizon haze band blending seamlessly into FogExp2
+    float hazeBand = exp(-abs(y) * 9.0) * 0.24;
+    skyCol = mix(skyCol, uHorizonColor * 1.06, hazeBand);
+
+    // Ground bounce below horizon
+    if (y < 0.0) {
+      float lowerT = clamp(-y * 4.5, 0.0, 1.0);
+      skyCol = mix(uHorizonColor, uGroundColor, lowerT);
+    }
+
+    // Mie forward-scattering solar glow + crisp solar disc
+    float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+    float sunHalo = pow(sunDot, 12.0) * 0.34 * uSunStrength;
+    float sunCore = pow(sunDot, 220.0) * 1.15 * uSunStrength;
+    skyCol += uSunColor * (sunHalo + sunCore) * smoothstep(-0.08, 0.06, y);
+
+    gl_FragColor = vec4(skyCol, 1.0);
+  }
+`;
+
+// Build a procedural PMREM sky + sun + ground reflection cubemap for crisp metallic rails, glass & gauges
+function buildProceduralSkyEnvMap(
+  gl: THREE.WebGLRenderer,
+  zenithHex: string,
+  horizonHex: string,
+  groundHex: string,
+  sunHex: string,
+  sunStrength: number
+): THREE.WebGLRenderTarget {
+  const pmrem = new THREE.PMREMGenerator(gl);
+  pmrem.compileEquirectangularShader();
+
+  const envScene = new THREE.Scene();
+  const skyGeo = new THREE.SphereGeometry(20, 20, 12);
+  const skyMat = new THREE.ShaderMaterial({
+    vertexShader: SKY_DOME_VERT,
+    fragmentShader: SKY_DOME_FRAG,
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {
+      uZenithColor: { value: new THREE.Color(zenithHex) },
+      uHorizonColor: { value: new THREE.Color(horizonHex) },
+      uGroundColor: { value: new THREE.Color(groundHex) },
+      uSunColor: { value: new THREE.Color(sunHex) },
+      uSunDir: { value: new THREE.Vector3(0.45, 0.62, 0.55).normalize() },
+      uSunStrength: { value: Math.max(0.45, sunStrength * 1.15) },
+    },
+  });
+  const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+  envScene.add(skyMesh);
+
+  // Subtle overhead soft skylight card for vivid specular highlights on curved steel rails & cab glass
+  const bounceGeo = new THREE.PlaneGeometry(16, 16);
+  const bounceMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(sunHex),
+    side: THREE.DoubleSide,
+  });
+  const bounceCard = new THREE.Mesh(bounceGeo, bounceMat);
+  bounceCard.position.set(4, 12, 5);
+  bounceCard.lookAt(0, 0, 0);
+  envScene.add(bounceCard);
+
+  const rt = pmrem.fromScene(envScene, 0.035);
+  skyGeo.dispose();
+  skyMat.dispose();
+  bounceGeo.dispose();
+  bounceMat.dispose();
+  pmrem.dispose();
+  return rt;
+}
 
 interface OrbitOffsetRef {
   yaw: number;
@@ -82,74 +180,81 @@ interface ExhaustParticle {
 }
 
 function computeSkyLighting(hours: number, weather: 'clear' | 'monsoon' | 'fog') {
-  // Normalize 0..24
   const h = ((hours % 24) + 24) % 24;
-  // Sun elevation curve: rises at 5:45, peaks at 12:30, sets at 18:45
   const sunAngle = ((h - 6) / 12) * Math.PI;
   const elev = Math.sin(sunAngle);
   const isNight = elev < -0.05;
   const isTwilight = elev >= -0.05 && elev < 0.24;
 
-  let skyHex = '#7BAFD4';
+  let zenithHex = '#3D7EC4';
+  let horizonHex = '#C6DEF2';
   let sunHex = '#FFF6E5';
-  let sunIntensity = 2.1;
-  let hemiIntensity = 0.85;
-  let groundHex = '#4B5742';
-  let fogNear = 95;
-  let fogFar = 680;
+  let sunIntensity = 2.25;
+  let hemiIntensity = 0.92;
+  let groundHex = '#4E5D44';
+  let fogDensity = 0.00112;
   let nightFactor = 0;
+  let sunStrength = 1.0;
+  let envPreset = 'day';
 
   if (isNight) {
-    skyHex = '#0C1424';
+    zenithHex = '#070D1A';
+    horizonHex = '#142033';
     sunHex = '#8AA8D6';
-    sunIntensity = 0.45;
-    hemiIntensity = 0.42;
-    groundHex = '#151C28';
-    fogNear = 55;
-    fogFar = 420;
+    sunIntensity = 0.48;
+    hemiIntensity = 0.44;
+    groundHex = '#141B26';
+    fogDensity = 0.00185;
     nightFactor = 1;
+    sunStrength = 0.28;
+    envPreset = 'night';
   } else if (isTwilight) {
-    skyHex = h < 12 ? '#D98E54' : '#C96F4A';
+    zenithHex = h < 12 ? '#4D6B9E' : '#3C4D7A';
+    horizonHex = h < 12 ? '#E7A36B' : '#DB8056';
     sunHex = '#FFB870';
-    sunIntensity = 1.65;
-    hemiIntensity = 0.7;
+    sunIntensity = 1.72;
+    hemiIntensity = 0.72;
     groundHex = '#4E4438';
-    fogNear = 80;
-    fogFar = 580;
+    fogDensity = 0.00145;
     nightFactor = Math.max(0, (0.24 - elev) / 0.29);
-  } else {
-    skyHex = '#88BBE2';
-    sunHex = '#FFF7E8';
-    sunIntensity = 2.15;
-    hemiIntensity = 0.9;
-    groundHex = '#566447';
+    sunStrength = 1.15;
+    envPreset = 'twilight';
   }
 
   if (weather === 'monsoon') {
-    skyHex = isNight ? '#0B1018' : '#586776';
-    sunIntensity *= 0.58;
-    hemiIntensity *= 0.82;
-    fogNear = 45;
-    fogFar = 300;
+    zenithHex = isNight ? '#090E16' : '#455363';
+    horizonHex = isNight ? '#151E2B' : '#7C8A98';
+    sunIntensity *= 0.56;
+    hemiIntensity *= 0.84;
+    fogDensity = 0.0033;
+    sunStrength *= 0.22;
+    envPreset = isNight ? 'night_monsoon' : 'monsoon';
   } else if (weather === 'fog') {
-    skyHex = isNight ? '#19222E' : '#B9C4CD';
+    zenithHex = isNight ? '#151E29' : '#A6B5C2';
+    horizonHex = isNight ? '#222E3D' : '#CAD4DC';
     sunIntensity *= 0.52;
-    hemiIntensity *= 0.95;
-    fogNear = 18;
-    fogFar = 145;
+    hemiIntensity *= 0.96;
+    fogDensity = 0.0088;
+    sunStrength *= 0.18;
+    envPreset = isNight ? 'night_fog' : 'fog';
   }
 
+  const sunY = Math.max(20, Math.sin(Math.max(0.16, sunAngle)) * 125);
+  const sunX = Math.cos(sunAngle) * 115;
+
   return {
-    skyHex,
+    zenithHex,
+    horizonHex,
     sunHex,
     sunIntensity,
     hemiIntensity,
     groundHex,
-    fogNear,
-    fogFar,
+    fogDensity,
     nightFactor,
-    sunY: Math.max(18, Math.sin(Math.max(0.15, sunAngle)) * 120),
-    sunX: Math.cos(sunAngle) * 110,
+    sunStrength,
+    envPreset,
+    sunY,
+    sunX,
   };
 }
 
@@ -163,6 +268,9 @@ const WorldController: React.FC<{
   const hemiLightRef = useRef<THREE.HemisphereLight>(null);
   const groundMeshRef = useRef<THREE.Mesh>(null);
   const horizonRingRef = useRef<THREE.Mesh>(null);
+  const skyDomeRef = useRef<THREE.Mesh>(null);
+  const envRtRef = useRef<THREE.WebGLRenderTarget | null>(null);
+  const lastEnvPresetRef = useRef<string>('');
 
   const locoRef = useRef<AnimatedLocoHandles | null>(null);
   const rearPushLocoRef = useRef<AnimatedLocoHandles | null>(null);
@@ -172,6 +280,8 @@ const WorldController: React.FC<{
   const signalsRef = useRef<SignalMeshHandle[]>([]);
   const lastBuiltOriginShiftRef = useRef<number>(-1);
   const hudEmitAccumRef = useRef(0);
+  const cabCanvasAccumRef = useRef(0);
+  const fpsCounterRef = useRef({ frames: 0, lastSecPerf: performance.now() });
   const lastFrameTimeRef = useRef(performance.now());
   const wiperAngleRef = useRef(0);
   const wheelSpinRef = useRef(0);
@@ -185,20 +295,54 @@ const WorldController: React.FC<{
   const rainMeshRef = useRef<THREE.InstancedMesh | null>(null);
   const rainOffsetsRef = useRef<Float32Array>(new Float32Array(0));
 
-  // 1. Setup mandatory RoomEnvironment studio reflection map on mount
-  useEffect(() => {
-    const pmrem = new THREE.PMREMGenerator(gl);
-    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environment = envTex;
-    pmrem.dispose();
+  // Procedural Atmospheric Gradient Sky Dome Material
+  const skyDomeMaterial = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        vertexShader: SKY_DOME_VERT,
+        fragmentShader: SKY_DOME_FRAG,
+        side: THREE.BackSide,
+        depthWrite: false,
+        fog: false,
+        uniforms: {
+          uZenithColor: { value: new THREE.Color('#3D7EC4') },
+          uHorizonColor: { value: new THREE.Color('#C6DEF2') },
+          uGroundColor: { value: new THREE.Color('#4E5D44') },
+          uSunColor: { value: new THREE.Color('#FFF6E5') },
+          uSunDir: { value: new THREE.Vector3(0.45, 0.65, 0.45).normalize() },
+          uSunStrength: { value: 1.0 },
+        },
+      }),
+    []
+  );
 
-    scene.fog = new THREE.Fog('#88BBE2', 95, 680);
-    scene.background = new THREE.Color('#88BBE2');
+  // 1. Setup Procedural Sky PMREM Environment Map & Exponential Atmospheric Distance Fog (FogExp2)
+  useEffect(() => {
+    const initialSky = computeSkyLighting(
+      simBus.environment.timeOfDayHours,
+      simBus.environment.weather
+    );
+    const rt = buildProceduralSkyEnvMap(
+      gl,
+      initialSky.zenithHex,
+      initialSky.horizonHex,
+      initialSky.groundHex,
+      initialSky.sunHex,
+      initialSky.sunStrength
+    );
+    envRtRef.current = rt;
+    lastEnvPresetRef.current = initialSky.envPreset;
+    scene.environment = rt.texture;
+
+    scene.fog = new THREE.FogExp2(initialSky.horizonHex, initialSky.fogDensity);
+    scene.background = new THREE.Color(initialSky.horizonHex);
 
     return () => {
-      envTex.dispose();
+      envRtRef.current?.dispose();
+      envRtRef.current = null;
+      skyDomeMaterial.dispose();
     };
-  }, [gl, scene]);
+  }, [gl, scene, skyDomeMaterial]);
 
   // 2. Software-WebGL demand pacing via WebGL2 fenceSync + 80ms breathing room (never starves main thread)
   useEffect(() => {
@@ -355,10 +499,13 @@ const WorldController: React.FC<{
     }
     rainOffsetsRef.current = offsets;
 
-    // Update terrain material texture for origin region
+    // Update multi-tone grass/soil PBR terrain texture + bump map for origin region
     if (groundMeshRef.current) {
       const mat = groundMeshRef.current.material as THREE.MeshStandardMaterial;
-      mat.map = getTerrainTexture(corridor.origin.terrain, IS_SOFTWARE_GL ? 1 : 4);
+      const terrainPbr = getTerrainTextures(corridor.origin.terrain, IS_SOFTWARE_GL ? 1 : 4);
+      mat.map = terrainPbr.map;
+      mat.bumpMap = terrainPbr.bumpMap;
+      mat.bumpScale = 0.14;
       mat.needsUpdate = true;
     }
 
@@ -366,6 +513,8 @@ const WorldController: React.FC<{
     if (IS_SOFTWARE_GL) invalidate();
 
     return () => {
+      leadLoco.centerDisplay.texture.dispose();
+      leadLoco.kavachDisplay.texture.dispose();
       smokeGeo.dispose();
       smokeMat.dispose();
       rainGeo.dispose();
@@ -471,7 +620,7 @@ const WorldController: React.FC<{
     // Update Instanced Scenery Window around train
     sceneryRef.current?.updateAroundDistance(phys.distanceM, corridor, ox, oy, oz);
 
-    // Keep ground plane & distant horizon mountains centered under train
+    // Keep ground plane, distant horizon hills & procedural gradient sky dome centered on train
     const trainRelX = leadSample.x - ox;
     const trainRelY = leadSample.y - oy;
     const trainRelZ = leadSample.z - oz;
@@ -481,18 +630,47 @@ const WorldController: React.FC<{
     if (horizonRingRef.current) {
       horizonRingRef.current.position.set(trainRelX, trainRelY - 8, trainRelZ);
     }
+    if (skyDomeRef.current) {
+      skyDomeRef.current.position.set(trainRelX, trainRelY - 12, trainRelZ);
+    }
 
-    // Update Sky, Warm/Cool Directional+Hemi Lighting & Horizon-Matched Fog
+    // Update Procedural Gradient Sky Dome, PMREM Sky Reflection Map, Directional/Hemi Lighting & FogExp2
     const sky = computeSkyLighting(environment.timeOfDayHours, environment.weather);
-    _skyColor.set(sky.skyHex);
+    _zenithColor.set(sky.zenithHex);
+    _horizonColor.set(sky.horizonHex);
+    _skyColor.copy(_zenithColor).lerp(_horizonColor, 0.42);
     _sunColor.set(sky.sunHex);
     _groundColor.set(sky.groundHex);
+    _sunDir.set(sky.sunX, sky.sunY, 60).normalize();
 
-    scene.background = _skyColor;
-    if (scene.fog instanceof THREE.Fog) {
-      scene.fog.color.copy(_skyColor);
-      scene.fog.near = sky.fogNear;
-      scene.fog.far = sky.fogFar;
+    skyDomeMaterial.uniforms.uZenithColor.value.copy(_zenithColor);
+    skyDomeMaterial.uniforms.uHorizonColor.value.copy(_horizonColor);
+    skyDomeMaterial.uniforms.uGroundColor.value.copy(_groundColor);
+    skyDomeMaterial.uniforms.uSunColor.value.copy(_sunColor);
+    skyDomeMaterial.uniforms.uSunDir.value.copy(_sunDir);
+    skyDomeMaterial.uniforms.uSunStrength.value = sky.sunStrength;
+
+    // Refresh PMREM reflection map cleanly only when time-of-day or weather preset switches
+    if (lastEnvPresetRef.current !== sky.envPreset) {
+      lastEnvPresetRef.current = sky.envPreset;
+      const nextRt = buildProceduralSkyEnvMap(
+        gl,
+        sky.zenithHex,
+        sky.horizonHex,
+        sky.groundHex,
+        sky.sunHex,
+        sky.sunStrength
+      );
+      const prevRt = envRtRef.current;
+      envRtRef.current = nextRt;
+      scene.environment = nextRt.texture;
+      prevRt?.dispose();
+    }
+
+    scene.background = _horizonColor;
+    if (scene.fog instanceof THREE.FogExp2) {
+      scene.fog.color.copy(_horizonColor);
+      scene.fog.density = sky.fogDensity;
     }
     if (sunLightRef.current) {
       sunLightRef.current.color.copy(_sunColor);
@@ -530,28 +708,36 @@ const WorldController: React.FC<{
         w.rotation.x = wheelSpinRef.current;
       }
 
-      // Animate Pantograph arm elevation smoothly (0 = folded flat, 1 = touching 5.55m contact wire)
+      // Animate Pantograph scissor arm elevation smoothly to touch the 25kV contact wire flush at y = 5.55m
       const pHeight = phys.pantographHeight;
       if (locoHandle.pantographLowerArm && locoHandle.pantographUpperArm) {
-        locoHandle.pantographLowerArm.rotation.x = 0.08 + pHeight * 0.56;
-        locoHandle.pantographUpperArm.rotation.x = -0.14 - pHeight * 1.12;
+        const frontH = phys.reverser < 0 ? pHeight : 0;
+        const lowerAng = 0.06 + frontH * 0.246;
+        locoHandle.pantographLowerArm.rotation.x = lowerAng;
+        locoHandle.pantographUpperArm.rotation.x = -lowerAng * 2;
+        if (locoHandle.pantographPanHead) {
+          locoHandle.pantographPanHead.rotation.x = lowerAng;
+        }
       }
       if (locoHandle.rearPantoLower && locoHandle.rearPantoUpper) {
-        // Indian Railways standard: raise rear pantograph in forward motion!
-        const rearH = pHeight;
-        locoHandle.rearPantoLower.rotation.x = 0.08 + rearH * 0.56;
-        locoHandle.rearPantoUpper.rotation.x = -0.14 - rearH * 1.12;
+        const rearH = phys.reverser < 0 ? 0 : pHeight;
+        const lowerAng = 0.06 + rearH * 0.246;
+        locoHandle.rearPantoLower.rotation.x = lowerAng;
+        locoHandle.rearPantoUpper.rotation.x = -lowerAng * 2;
+        if (locoHandle.rearPantoHead) {
+          locoHandle.rearPantoHead.rotation.x = lowerAng;
+        }
       }
 
-      // Headlights & volumetric twin-beam cone
-      const hlIntensity = phys.headlightOn ? 4.2 : 0.05;
+      // Headlights (High / Dim / Off) & volumetric twin-beam cone
+      const hlIntensity =
+        phys.headlightMode === 'high' ? 4.4 : phys.headlightMode === 'dim' ? 1.8 : 0.05;
       for (const lamp of locoHandle.headlightMeshes) {
         (lamp.material as THREE.MeshStandardMaterial).emissiveIntensity = hlIntensity;
       }
       if (locoHandle.headlightCone) {
-        const coneOpacity = phys.headlightOn
-          ? Math.max(0.02, sky.nightFactor * 0.16 + (environment.weather === 'fog' ? 0.12 : 0))
-          : 0;
+        const coneMult = phys.headlightMode === 'high' ? 1 : phys.headlightMode === 'dim' ? 0.45 : 0;
+        const coneOpacity = coneMult * Math.max(0.02, sky.nightFactor * 0.16 + (environment.weather === 'fog' ? 0.12 : 0));
         (locoHandle.headlightCone.material as THREE.MeshBasicMaterial).opacity = coneOpacity;
         locoHandle.headlightCone.visible = coneOpacity > 0.01;
       }
@@ -562,20 +748,26 @@ const WorldController: React.FC<{
         mat.emissiveIntensity = phys.flasherOn && Math.sin(nowPerf * 0.014) > 0 ? 4.5 : 0.08;
       }
 
-      // Cab Interior Live Instruments, Animated Levers, Kavach DMI & Wipers (Camera 1)
-      const speedMax = Math.max(120, locoSpec.maxSpeedKmh);
+      // Cab Interior Live Instruments, 4 White Air Pressure Gauges, Brass A-9/SA-9, Live Center & Kavach Screens (Camera 1)
+      const speedMax = Math.max(160, locoSpec.maxSpeedKmh);
       const speedFrac = Math.min(1, phys.speedKmh / speedMax);
       locoHandle.speedNeedle.rotation.z = Math.PI * 0.75 - speedFrac * Math.PI * 1.5;
-
-      const bpFrac = Math.min(1, phys.brakePipeFrontKgCm2 / 6);
-      locoHandle.bpNeedle.rotation.z = Math.PI * 0.75 - bpFrac * Math.PI * 1.5;
 
       const teMax = Math.max(400, locoSpec.maxTractiveEffortKn);
       const teFrac = Math.min(1, Math.abs(phys.tractiveEffortKn) / teMax);
       locoHandle.teNeedle.rotation.z = Math.PI * 0.75 - teFrac * Math.PI * 1.5;
 
-      locoHandle.throttleLever.rotation.x = -0.45 + (phys.throttleNotch / 8) * 0.9;
-      locoHandle.brakeLever.rotation.x = -0.4 + Math.min(1, phys.trainBrakeA9) * 0.85;
+      // 4 White Pressure Gauges (0–12 kg/cm² scale matching Reference Image 1)
+      locoHandle.bpNeedle.rotation.z = Math.PI * 0.75 - Math.min(1, phys.brakePipeFrontKgCm2 / 12) * Math.PI * 1.5;
+      locoHandle.fpNeedle.rotation.z = Math.PI * 0.75 - Math.min(1, phys.feedPipeKgCm2 / 12) * Math.PI * 1.5;
+      locoHandle.bcNeedle.rotation.z = Math.PI * 0.75 - Math.min(1, phys.brakeCylinderKgCm2 / 12) * Math.PI * 1.5;
+      locoHandle.mrNeedle.rotation.z = Math.PI * 0.75 - Math.min(1, phys.mainReservoirKgCm2 / 12) * Math.PI * 1.5;
+
+      // Animated Master Controller Throttle (0-8), Reverser (FWD/NEU/REV), Brass A-9 & SA-9 Handles
+      locoHandle.throttleLever.rotation.x = 0.42 - (phys.throttleNotch / 8) * 0.88;
+      locoHandle.reverserLever.rotation.x = -phys.reverser * 0.36;
+      locoHandle.brakeLever.rotation.y = 0.35 - Math.min(1, phys.trainBrakeA9) * 1.25;
+      locoHandle.locoBrakeLever.rotation.y = 0.35 - Math.min(1, phys.locoBrakeSA9) * 1.25;
 
       const kavachMat = locoHandle.kavachLedMesh.material as THREE.MeshBasicMaterial;
       if (phys.kavachState === 'SPAD_TRIP' || phys.kavachState === 'BRAKE_INTERVENTION') {
@@ -583,7 +775,7 @@ const WorldController: React.FC<{
       } else if (phys.kavachState === 'OVERSPEED' || phys.kavachState === 'APPROACH_WARN') {
         kavachMat.color.set('#F59E0B');
       } else {
-        kavachMat.color.set('#10B981');
+        kavachMat.color.set('#DC2626');
       }
 
       // Sweep windshield wipers when K toggled or monsoon rain active
@@ -601,6 +793,34 @@ const WorldController: React.FC<{
       const inCab = simBus.cameraMode === 1 && screenState !== 'title';
       locoHandle.cabGroup.visible = inCab;
       locoHandle.exteriorHullGroup.visible = !inCab;
+
+      // Update dynamic 3D cab LCD screens (Center DDS & Right Kavach DMI) at ~6 Hz only while in Camera 1
+      cabCanvasAccumRef.current += realDt;
+      if (inCab && cabCanvasAccumRef.current >= 0.16) {
+        cabCanvasAccumRef.current = 0;
+        const oheKv =
+          locoSpec.propulsion === 'diesel'
+            ? 0
+            : phys.pantographHeight > 0.85 && phys.vcbClosed && !phys.inNeutralSection
+              ? 25.2
+              : 0;
+        const displayPayload = {
+          speedKmh: phys.speedKmh,
+          maxSpeedKmh: speedMax,
+          oheKv,
+          teKn: phys.tractiveEffortKn,
+          maxTeKn: teMax,
+          bpBar: phys.brakePipeFrontKgCm2,
+          pantoRaised: phys.pantographRaised,
+          vcbClosed: phys.vcbClosed,
+          nextSignalAspect: phys.nextSignalAspect,
+          nextSignalDistM: phys.nextSignalDistM,
+          targetSpeedKmh: phys.kavachTargetSpeedKmh,
+          kavachState: phys.kavachState,
+        };
+        locoHandle.centerDisplay.update(displayPayload);
+        locoHandle.kavachDisplay.update(displayPayload);
+      }
     }
 
     // Position every Coach / Freight Wagon accurately along the curved 3D track spline
@@ -712,16 +932,28 @@ const WorldController: React.FC<{
       }
     }
 
-    // Update Procedural Web Audio Engine
+    // Update Procedural Web Audio Engine (default 0.25 master gain + user Volume slider)
     soundEngine.setMuted(environment.audioMuted);
+    soundEngine.setVolume(environment.masterVolume);
     soundEngine.update(phys, locoSpec, screenState !== 'playing');
 
-    // 5. Camera Choreography (Title Cinematic Tour + All 5 Gameplay Camera Modes with Exponential Damping)
+    // Track smoothed FPS counter
+    fpsCounterRef.current.frames += 1;
+    const elapsedFpsMs = nowPerf - fpsCounterRef.current.lastSecPerf;
+    if (elapsedFpsMs >= 500) {
+      const measured = Math.round((fpsCounterRef.current.frames * 1000) / elapsedFpsMs);
+      simBus.fps = IS_SOFTWARE_GL ? Math.min(60, Math.max(12, measured)) : Math.min(144, Math.max(1, measured));
+      fpsCounterRef.current.frames = 0;
+      fpsCounterRef.current.lastSecPerf = nowPerf;
+    }
+
+    // 5. Camera Choreography (Title Cinematic Tour + All 5 Reference-Matched Gameplay Cameras)
     const camMode = simBus.cameraMode;
     if (camMode !== lastCameraModeRef.current || screenState !== lastScreenStateRef.current) {
       lastCameraModeRef.current = camMode;
       lastScreenStateRef.current = screenState;
-      cameraSnapNeededRef.current = camMode === 1 || camMode === 4; // snap immediately into interior cab/coach views
+      cameraSnapNeededRef.current = true;
+      if (camMode === 1) cabCanvasAccumRef.current = 1; // force immediate canvas draw on entering cab
     }
 
     const heading = leadSample.heading;
@@ -732,53 +964,92 @@ const WorldController: React.FC<{
 
     if (screenState === 'title') {
       // Heroic unobstructed trackside 3/4 showcase ahead-left of the locomotive on the sunlit origin platform
-      // Frames the entire WAP-7 nose, pantograph, LHB coaches, Platform 1 & Yellow CSMT Nameboard on the right 65%
       const t = nowPerf * 0.00022;
-      const swayX = Math.sin(t) * 0.65;
-      const swayY = Math.sin(t * 1.3) * 0.22;
+      const swayX = Math.sin(t) * 0.55;
+      const swayY = Math.sin(t * 1.3) * 0.18;
       _camTargetPos.set(
-        trainRelX - 2.3 + swayX,
-        trainRelY + 3.05 + swayY,
-        trainRelZ - 21.5
+        trainRelX - 2.35 + swayX,
+        trainRelY + 3.0 + swayY,
+        trainRelZ - 21.0
       );
-      _camTargetLook.set(trainRelX + 1.55, trainRelY + 2.55, trainRelZ + 2.5);
+      _camTargetLook.set(trainRelX + 1.45, trainRelY + 2.55, trainRelZ + 2.5);
     } else if (camMode === 1) {
-      // Camera 1: 3D Loco Pilot Cab View (unobstructed split windshield + working analog gauges, Kavach DMI & wipers)
+      // Camera 1: Reference Image 1 — Full Wrap-Around 3D Loco Pilot Cab View
+      // Frames ALL 4 left white gauges, center live DDS screen, twin black dials, Kavach DMI, brass A-9/SA-9 handles & split panoramic windshield!
       _euler.set(leadSample.pitch, leadSample.heading, leadSample.cant, 'YXZ');
       _quat.setFromEuler(_euler);
-      const vib = Math.sin(nowPerf * 0.032) * Math.min(0.014, phys.speedKmh * 0.00012);
-      const cabLocalZ = -locoSpec.lengthMeters * 0.5 + 1.92;
-      _localVec.set(0.32, 3.02 + vib, cabLocalZ).applyQuaternion(_quat);
+      const vib = Math.sin(nowPerf * 0.032) * Math.min(0.012, phys.speedKmh * 0.0001);
+      const cabOriginZ = -locoSpec.lengthMeters * 0.5 + 1.55;
+      _localVec.set(0.04, 2.25 + 0.78 + vib, cabOriginZ + 0.76).applyQuaternion(_quat);
       _camTargetPos.set(trainRelX + _localVec.x, trainRelY + _localVec.y, trainRelZ + _localVec.z);
 
-      _localVec.set(0.28, 2.74, cabLocalZ - 16).applyQuaternion(_quat);
+      _localVec.set(0.04, 2.25 + 0.28, cabOriginZ - 2.4).applyQuaternion(_quat);
       _camTargetLook.set(trainRelX + _localVec.x, trainRelY + _localVec.y, trainRelZ + _localVec.z);
     } else if (camMode === 2) {
-      // Camera 2: Exterior Trackside / Chase Camera (Mouse Orbit + Zoom)
+      // Camera 2: Reference Image 2 — Exterior Chase / Trackside Hero Orbit Camera (Mouse Drag + Wheel Zoom)
       const orb = orbitRef.current;
       const totalYaw = heading + orb.yaw;
       const horizDist = Math.cos(orb.pitch) * orb.distance;
       const vertDist = Math.sin(orb.pitch) * orb.distance;
       _camTargetPos.set(
         trainRelX + Math.sin(totalYaw) * horizDist,
-        trainRelY + 3.6 + vertDist,
+        trainRelY + 2.35 + vertDist,
         trainRelZ + Math.cos(totalYaw) * horizDist
       );
-      _camTargetLook.set(trainRelX + fwdX * 10, trainRelY + 2.6, trainRelZ + fwdZ * 10);
+      _camTargetLook.set(trainRelX - fwdX * 4, trainRelY + 2.45, trainRelZ - fwdZ * 4);
     } else if (camMode === 3) {
-      // Camera 3: Roof / Pantograph & 25kV OHE Catenary View
+      // Camera 3: Roof / Rear Pantograph & 25kV OHE Catenary View
       _camTargetPos.set(
-        trainRelX + rightX * 3.8 - fwdX * 5.5,
+        trainRelX + rightX * 3.6 - fwdX * 7.2,
         trainRelY + 6.45,
-        trainRelZ + rightZ * 3.8 - fwdZ * 5.5
+        trainRelZ + rightZ * 3.6 - fwdZ * 7.2
       );
       _camTargetLook.set(
-        trainRelX + fwdX * 7.0,
+        trainRelX + fwdX * 4.5,
         trainRelY + 5.15,
-        trainRelZ + fwdZ * 7.0
+        trainRelZ + fwdZ * 4.5
       );
     } else if (camMode === 4) {
-      // Camera 4: Passenger Coach Window View (looking diagonally out across passing tracks & scenery)
+      // Camera 4: Reference Image 3 — Authentic Indian Railways Station / Platform View!
+      // Anchors on Platform 1 of the nearest station stop looking past the perpendicular yellow multilingual nameboard,
+      // hanging C1/C2/B1 LEDs, IRCTC stall, steel FOB, and oncoming WAP-7 locomotive!
+      let nearestStop = corridor.stops[0];
+      let minStopDelta = Math.abs(corridor.stops[0].distanceM - phys.distanceM);
+      for (const st of corridor.stops) {
+        const d = Math.abs(st.distanceM - phys.distanceM);
+        if (d < minStopDelta) {
+          minStopDelta = d;
+          nearestStop = st;
+        }
+      }
+      if (minStopDelta < 650) {
+        const stSample = sampleTrack(corridor, nearestStop.distanceM);
+        const stCos = Math.cos(stSample.heading);
+        const stSin = Math.sin(stSample.heading);
+        // Local station coordinates: x = +3.15 (Platform 1 edge), y = 2.95, z = -34.2 (10m in front of yellow heroBoard at z=-24!)
+        const localCamX = 3.15;
+        const localCamZ = -34.2;
+        const wx = stSample.x + stCos * localCamX + stSin * localCamZ;
+        const wz = stSample.z - stSin * localCamX + stCos * localCamZ;
+        _camTargetPos.set(wx - ox, stSample.y - oy + 2.95, wz - oz);
+
+        // Aim along the platform towards the WAP-7 front nose & FOB truss
+        const localLookX = 0.85;
+        const localLookZ = 8.0;
+        const lx = stSample.x + stCos * localLookX + stSin * localLookZ;
+        const lz = stSample.z - stSin * localLookX + stCos * localLookZ;
+        _camTargetLook.set(lx - ox, stSample.y - oy + 2.55, lz - oz);
+      } else {
+        // Trackside fly-by camera when out in open countryside between stations
+        _camTargetPos.set(
+          trainRelX + rightX * 7.5 + fwdX * 26,
+          trainRelY + 3.2,
+          trainRelZ + rightZ * 7.5 + fwdZ * 26
+        );
+        _camTargetLook.set(trainRelX, trainRelY + 2.6, trainRelZ);
+      }
+    } else {
+      // Camera 5: Passenger Coach Window View (looking diagonally out across passing tracks & Indian countryside)
       const cX = coach2Sample.x - ox;
       const cY = coach2Sample.y - oy;
       const cZ = coach2Sample.z - oz;
@@ -792,17 +1063,6 @@ const WorldController: React.FC<{
         cY + 2.4,
         cZ + cRightZ * 14 + cFwdZ * 26
       );
-    } else {
-      // Camera 5: Free Drone / Cinematic Fly-By Camera
-      const orb = orbitRef.current;
-      const flyAngle = heading + orb.yaw + 0.65;
-      const droneDist = Math.max(18, orb.distance * 1.45);
-      _camTargetPos.set(
-        trainRelX + Math.sin(flyAngle) * droneDist,
-        trainRelY + 12.5 + Math.sin(orb.pitch) * 14,
-        trainRelZ + Math.cos(flyAngle) * droneDist
-      );
-      _camTargetLook.set(trainRelX - fwdX * 18, trainRelY + 2.4, trainRelZ - fwdZ * 18);
     }
 
     if (cameraSnapNeededRef.current || IS_SOFTWARE_GL) {
@@ -818,10 +1078,10 @@ const WorldController: React.FC<{
     camera.position.copy(_smoothCamPos);
     camera.lookAt(_smoothCamLook);
 
-    // Subtle speed FOV kick in Cab & Chase views
+    // Subtle speed FOV kick tuned per camera mode
     if (camera instanceof THREE.PerspectiveCamera) {
-      const baseFov = camMode === 1 ? 64 : camMode === 3 ? 52 : 58;
-      const targetFov = baseFov + Math.min(8, (phys.speedKmh / 160) * 8);
+      const baseFov = camMode === 1 ? 70 : camMode === 3 ? 50 : camMode === 4 ? 54 : 56;
+      const targetFov = baseFov + (camMode === 4 ? 0 : Math.min(7, (phys.speedKmh / 160) * 7));
       if (Math.abs(camera.fov - targetFov) > 0.15) {
         camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 5, realDt);
         camera.updateProjectionMatrix();
@@ -854,34 +1114,40 @@ const WorldController: React.FC<{
 
   return (
     <>
-      <hemisphereLight ref={hemiLightRef} args={['#88BBE2', '#566447', 0.9]} />
+      <hemisphereLight ref={hemiLightRef} args={['#88BBE2', '#4E5D44', 0.92]} />
       <directionalLight
         ref={sunLightRef}
-        position={[60, 85, 60]}
-        intensity={2.1}
-        color="#FFF7E8"
+        position={[60, 88, 60]}
+        intensity={2.25}
+        color="#FFF6E5"
         castShadow={!IS_SOFTWARE_GL}
-        shadow-mapSize-width={1024}
-        shadow-mapSize-height={1024}
+        shadow-mapSize-width={IS_SOFTWARE_GL ? 512 : 2048}
+        shadow-mapSize-height={IS_SOFTWARE_GL ? 512 : 2048}
+        shadow-radius={3}
         shadow-camera-near={10}
-        shadow-camera-far={240}
-        shadow-camera-left={-60}
-        shadow-camera-right={60}
-        shadow-camera-top={60}
-        shadow-camera-bottom={-60}
-        shadow-bias={-0.0005}
-        shadow-normalBias={0.02}
+        shadow-camera-far={260}
+        shadow-camera-left={-72}
+        shadow-camera-right={72}
+        shadow-camera-top={72}
+        shadow-camera-bottom={-72}
+        shadow-bias={-0.0004}
+        shadow-normalBias={0.024}
       />
 
-      {/* Expansive Indian Countryside Terrain */}
-      <mesh ref={groundMeshRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.38, 0]} receiveShadow>
+      {/* Procedural Atmospheric Gradient Sky Dome (Rayleigh sky + Mie sun glow + seamless FogExp2 horizon) */}
+      <mesh ref={skyDomeRef} material={skyDomeMaterial} frustumCulled={false} renderOrder={-10}>
+        <sphereGeometry args={[950, 28, 18]} />
+      </mesh>
+
+      {/* Expansive Indian Countryside Terrain with Multi-Tone Grass/Soil PBR Bump Map */}
+      <mesh ref={groundMeshRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.38, 0]} receiveShadow={!IS_SOFTWARE_GL}>
         <planeGeometry args={[1600, 1600, 1, 1]} />
-        <meshStandardMaterial color="#FFFFFF" roughness={0.94} metalness={0.02} />
+        <meshStandardMaterial color="#FFFFFF" roughness={0.95} metalness={0.02} envMapIntensity={0.45} />
       </mesh>
 
       {/* Distant Natural Horizon Hills / Western Ghats Ridge Ring */}
       <mesh ref={horizonRingRef} geometry={horizonGeo} position={[0, -8, 0]}>
-        <meshStandardMaterial color="#4A5B56" roughness={0.95} metalness={0.02} side={THREE.BackSide} />
+        <meshStandardMaterial color="#586968" roughness={0.96} metalness={0.02} envMapIntensity={0.35} side={THREE.BackSide} />
       </mesh>
 
       {/* Dynamic Rolling Stock, Track Scenery, Stations & Signals */}
@@ -893,9 +1159,10 @@ const WorldController: React.FC<{
 export const TrainScene: React.FC<{ sceneRevision: number }> = ({ sceneRevision }) => {
   const [contextLost, setContextLost] = useState(false);
   const orbitRef = useRef<OrbitOffsetRef>({
-    yaw: -0.24,
-    pitch: 0.31,
-    distance: 21,
+    // Heroic unobstructed trackside front-3/4 angle cleanly below station canopies & ideal for countryside chase (Image 2!)
+    yaw: Math.PI + 0.15,
+    pitch: 0.04,
+    distance: 22,
     dragging: false,
     lastX: 0,
     lastY: 0,
@@ -965,10 +1232,12 @@ export const TrainScene: React.FC<{ sceneRevision: number }> = ({ sceneRevision 
           antialias: !IS_SOFTWARE_GL,
           powerPreference: 'high-performance',
           toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: 1.1,
+          toneMappingExposure: 1.08,
         }}
         onCreated={({ gl }) => {
           gl.outputColorSpace = THREE.SRGBColorSpace;
+          gl.shadowMap.enabled = !IS_SOFTWARE_GL;
+          gl.shadowMap.type = THREE.PCFSoftShadowMap;
           const canvas = gl.domElement;
           canvas.addEventListener('webglcontextlost', (ev) => {
             ev.preventDefault();

@@ -700,6 +700,28 @@ export interface FeaturedCorridor {
 
 export const FEATURED_CORRIDORS: FeaturedCorridor[] = [
   {
+    id: 'ndls_agc',
+    name: 'New Delhi (NDLS) → Agra Cantt (AGC)',
+    originCode: 'NDLS',
+    destCode: 'AGC',
+    highlight: '160 km/h Gatimaan / Taj high-speed trunk line via Palwal & Mathura Jn',
+    defaultLocoId: 'wap7',
+    defaultLiveryId: 'wap7_gzb',
+    defaultCoachId: 'lhb_rajdhani',
+    defaultConsistCount: 16,
+  },
+  {
+    id: 'ndls_hwh',
+    name: 'New Delhi (NDLS) → Howrah (HWH · 12302 Rajdhani)',
+    originCode: 'NDLS',
+    destCode: 'HWH',
+    highlight: 'Iconic 12302 Howrah Rajdhani Express grand trunk via Aligarh, Kanpur & DDU',
+    defaultLocoId: 'wap7',
+    defaultLiveryId: 'wap7_gzb',
+    defaultCoachId: 'lhb_rajdhani',
+    defaultConsistCount: 22,
+  },
+  {
     id: 'csmt_pune',
     name: 'Mumbai CSMT → Pune (Bhor Ghat)',
     originCode: 'CSMT',
@@ -712,7 +734,7 @@ export const FEATURED_CORRIDORS: FeaturedCorridor[] = [
   },
   {
     id: 'ndls_cnb',
-    name: 'New Delhi → Kanpur Central (160 km/h Corridor)',
+    name: 'New Delhi → Kanpur Central (Vande Bharat)',
     originCode: 'NDLS',
     destCode: 'CNB',
     highlight: 'High-speed Grand Chord trunk route with Kavach & Vande Bharat runs',
