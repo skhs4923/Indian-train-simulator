@@ -1,0 +1,6 @@
+{
+  "name": "Bharat Rail Sim",
+  "description": "Ultra-realistic 3D Indian Railways Train Simulator with complete electric/diesel/EMU rolling stock, 300+ Pan-India stations across all 19 zones, twin-pipe air brake physics, 4-aspect signaling, Kavach ATP, and procedural Web Audio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
